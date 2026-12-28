@@ -781,10 +781,15 @@ class QuestDevice:
         self._fb_checked(self.fb(['flash', 'boot_%s' % slot, boot_img], timeout=240),
                          'flash boot_%s' % slot)
         self.log('[*] Flashing complete; rebooting to Android...')
-        try:
-            self.fb(['reboot'], timeout=30)
-        except Exception:
-            pass
+        rc, out, err = self.fb(['reboot'], timeout=30)
+        txt = (out + err).strip()
+        if rc != 0 or re.search(r'(?m)^FAILED\b', txt):
+            time.sleep(1.0)
+            if self.fastboot_serial_present():
+                rc2, out2, err2 = self.fb(['reboot'], timeout=30)
+                txt2 = (out2 + err2).strip()
+                if (rc2 != 0 or re.search(r'(?m)^FAILED\b', txt2)) and self.fastboot_serial_present():
+                    raise UnlockError('fastboot reboot failed (rc=%s): %s' % (rc2, txt2[-300:]))
 
     # ------------------------------------------------------------- checks
     def boot_fix_already_applied(self, slot, build, syspatch_status):
@@ -836,10 +841,21 @@ class QuestDevice:
         booted = False
         last_st = ''
         recovery_since = None
+        saw_fastboot_gone = False
+        fastboot_since = None
         while time.time() - t0 < timeout:
             el = time.time() - t0
             if self.fastboot_serial_present():
-                raise UnlockError('headset rebooted back into fastboot instead of Android (%.0fs)' % el)
+                if saw_fastboot_gone:
+                    raise UnlockError('headset rebooted back into fastboot instead of Android (%.0fs)' % el)
+                if fastboot_since is None:
+                    fastboot_since = time.time()
+                elif time.time() - fastboot_since > 15:
+                    raise UnlockError('headset remained in fastboot instead of rebooting to Android (%.0fs)' % el)
+                time.sleep(1)
+                continue
+            saw_fastboot_gone = True
+            fastboot_since = None
             st = None
             for s, state in self.list_adb():
                 if s == self.serial:
