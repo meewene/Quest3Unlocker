@@ -140,7 +140,8 @@ class QuestDevice:
     def push(self, local, remote, timeout=90):
         rc, out, err = self._run_adb(['push', local, remote], timeout=timeout)
         txt = (out + err).strip()
-        if rc != 0 or 'error' in txt.lower():
+        has_err = bool(re.search(r'(?im)^(?:adb(?:\.exe)?:\s*)?error:|\bfailed to copy\b', txt))
+        if rc != 0 or has_err:
             raise UnlockError('adb push %s -> %s failed: %s' % (os.path.basename(local), remote, txt[-300:]))
         return txt
 
@@ -774,8 +775,10 @@ class QuestDevice:
     def _fb_checked(self, res, label, require_okay=True):
         rc, out, err = res
         txt = (out + err).strip()
-        ok = (rc == 0 and 'FAILED' not in txt and 'error:' not in txt.lower()
-              and (not require_okay or 'OKAY' in txt))
+        has_failed = bool(re.search(r'(?m)^FAILED\b|\bFAILED\s*\(', txt))
+        has_err = bool(re.search(r'(?im)^(?:fastboot(?:\.exe)?:\s*)?error:', txt))
+        has_okay = bool(re.search(r'(?m)^OKAY\b|\bOKAY\s*(?:\[|$)', txt))
+        ok = (rc == 0 and not has_failed and not has_err and (not require_okay or has_okay))
         self.log('    [fastboot] %s -> %s' % (label, 'OK' if ok else 'FAILED'))
         if not ok:
             raise UnlockError('fastboot %s failed (rc=%s): %s' % (label, rc, txt[-500:]))
