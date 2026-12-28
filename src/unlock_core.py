@@ -313,11 +313,17 @@ class QuestDevice:
     def pending_flash_path(self):
         return os.path.join(self.work_dir, 'pending_flash.json')
 
-    def save_pending_flash(self, slot, build, misc_zero):
+    def save_pending_flash(self, slot, build, misc_zero, stage='syspatch_verified'):
         path = self.pending_flash_path()
         part = path + '.part'
         with open(part, 'w', encoding='utf-8') as f:
-            json.dump({'serial': self.serial, 'slot': slot, 'build': build, 'misc_zero': bool(misc_zero)}, f)
+            json.dump({
+                'serial': self.serial,
+                'slot': slot,
+                'build': build,
+                'misc_zero': bool(misc_zero),
+                'stage': stage,
+            }, f)
         os.replace(part, path)
 
     def load_pending_flash(self):
@@ -860,14 +866,17 @@ class QuestDevice:
         return {'status': 'need', 'dev': dev, 'bs': bs, 'blocks': blocks, 'sp': sp, 'need': list(blocks)}
 
     def apply_syspatch(self, slot, build, preflight=None):
+        self._last_syspatch_clean = False
         plan = preflight if preflight is not None else self.preflight_syspatch(slot, build)
         if plan['status'] == 'already':
+            self._last_syspatch_clean = True
             return 'already'
         dev = plan['dev']
         bs = plan['bs']
         blocks = plan['blocks']
         sp = plan['sp']
         need = plan['need']
+        was_stock = (plan['status'] == 'need')
         self.log('    Applying %d block(s) to %s...' % (len(need), dev))
 
         def rollback():
@@ -875,14 +884,21 @@ class QuestDevice:
                 rc_rb, out_rb = self._write_syspatch_blocks(dev, bs, need, 'before_b64')
                 if rc_rb == 0:
                     self.log('    [!] Rolled back %d /system block(s) to pre-write bytes.' % len(need))
-                else:
-                    self.log('    [!] Rollback of /system blocks failed (rc=%s out=%r)' % (rc_rb, out_rb[-200:]))
+                    if was_stock:
+                        self._last_syspatch_clean = True
+                    return True
+                self.log('    [!] Rollback of /system blocks failed (rc=%s out=%r)' % (rc_rb, out_rb[-200:]))
             except Exception as e:
                 self.log('    [!] Rollback of /system blocks raised: %s' % e)
+            return False
 
         code, out = self._write_syspatch_blocks(dev, bs, need, 'after_b64')
         if code != 0:
-            rollback()
+            if code == 3:
+                if was_stock:
+                    self._last_syspatch_clean = True
+            else:
+                rollback()
             raise UnlockError('writing system patch blocks failed (rc=%s out=%r)' % (code, out[-400:]))
         self.log('    wrote %d block(s) to %s; verifying readback...' % (len(need), dev))
 
@@ -967,15 +983,22 @@ class QuestDevice:
                               % (timeout, extra, hint))
         self.log('[+] Headset is in fastboot mode (serial %s).' % self.serial)
 
-    def _fb_checked(self, res, label, require_okay=True):
+    def _fb_checked(self, res, label, require_okay=True, require_substr=None):
         rc, out, err = res
-        txt = (out + err).strip()
+        txt = ((out or '') + '\n' + (err or '')).strip()
         has_failed = bool(re.search(r'(?m)^FAILED\b|\bFAILED\s*\(', txt))
         has_err = bool(re.search(r'(?im)^(?:fastboot(?:\.exe)?:\s*)?error:', txt))
         has_okay = bool(re.search(r'(?m)^OKAY\b|\bOKAY\s*(?:\[|$)', txt))
-        ok = (rc == 0 and not has_failed and not has_err and (not require_okay or has_okay))
+        has_sub = (not require_substr) or (require_substr in txt)
+        ok = (rc == 0 and not has_failed and not has_err and (not require_okay or has_okay) and has_sub)
         self.log('    [fastboot] %s -> %s' % (label, 'OK' if ok else 'FAILED'))
+        for line in txt.splitlines():
+            s = line.strip()
+            if s:
+                self.log('      %s' % s)
         if not ok:
+            if rc == 0 and not has_failed and not has_err and (not require_okay or has_okay) and not has_sub:
+                raise UnlockError('fastboot %s did not report %r: %s' % (label, require_substr, txt[-500:]))
             raise UnlockError('fastboot %s failed (rc=%s): %s' % (label, rc, txt[-500:]))
         return txt
 
@@ -1005,6 +1028,9 @@ class QuestDevice:
         return paths
 
     def flash_boot_fix(self, slot, build, misc_zero):
+        if self.fastboot_getvar('is-userspace').lower() == 'yes':
+            raise UnlockError('headset is in userspace fastbootd instead of bootloader fastboot; '
+                              'reboot to bootloader and retry with --resume-fastboot.')
         unlocked = self.fastboot_getvar('unlocked')
         if unlocked != 'yes':
             raise UnlockError('fastboot reports bootloader NOT unlocked (unlocked=%r); refusing to flash.'
@@ -1014,6 +1040,14 @@ class QuestDevice:
         if cur_slot != slot:
             raise UnlockError('fastboot active slot mismatch (expected %s, got %r)' % (slot, cur_slot))
         self.log('    [fastboot] current-slot: %s' % slot)
+        fb_product = self.fastboot_getvar('product')
+        slot_succ = self.fastboot_getvar('slot-successful:%s' % slot)
+        slot_retry = self.fastboot_getvar('slot-retry-count:%s' % slot)
+        slot_unboot = self.fastboot_getvar('slot-unbootable:%s' % slot)
+        self.log('    [fastboot] product=%r slot-successful=%r slot-retry-count=%r slot-unbootable=%r'
+                 % (fb_product, slot_succ, slot_retry, slot_unboot))
+        if slot_unboot.lower() == 'yes':
+            raise UnlockError('fastboot reports slot %s is marked unbootable; refusing to flash.' % slot)
 
         if not misc_zero:
             self._fb_checked(self.fb(['erase', 'misc'], timeout=30), 'erase misc')
@@ -1025,7 +1059,8 @@ class QuestDevice:
         self._fb_checked(self.fb(['--disable-verity', '--disable-verification',
                                   'flash', 'vbmeta_%s' % slot,
                                   vb_paths['vbmeta']], timeout=60),
-                         'flash vbmeta_%s (disable-verity/verification)' % slot)
+                         'flash vbmeta_%s (disable-verity/verification)' % slot,
+                         require_substr='Rewriting vbmeta struct at offset: 0')
         self._fb_checked(self.fb(['--disable-verity', '--disable-verification',
                                   'flash', 'vbmeta_system_%s' % slot,
                                   vb_paths['vbmeta_system']], timeout=60),
@@ -1034,13 +1069,13 @@ class QuestDevice:
                          'flash boot_%s' % slot)
         self.log('[*] Flashing complete; rebooting to Android...')
         rc, out, err = self.fb(['reboot'], timeout=30)
-        txt = (out + err).strip()
-        if rc != 0 or re.search(r'(?m)^FAILED\b', txt):
+        txt = ((out or '') + '\n' + (err or '')).strip()
+        if rc != 0 or re.search(r'(?m)^FAILED\b|\bFAILED\s*\(', txt):
             time.sleep(1.0)
             if self.fastboot_serial_present():
                 rc2, out2, err2 = self.fb(['reboot'], timeout=30)
-                txt2 = (out2 + err2).strip()
-                if (rc2 != 0 or re.search(r'(?m)^FAILED\b', txt2)) and self.fastboot_serial_present():
+                txt2 = ((out2 or '') + '\n' + (err2 or '')).strip()
+                if (rc2 != 0 or re.search(r'(?m)^FAILED\b|\bFAILED\s*\(', txt2)) and self.fastboot_serial_present():
                     raise UnlockError('fastboot reboot failed (rc=%s): %s' % (rc2, txt2[-300:]))
 
     # ------------------------------------------------------------- checks

@@ -91,15 +91,27 @@ def confirm_or_exit(args, log):
 def run_fastboot_resume(dev, log, args, saved=None):
     serial = dev.wait_for_fastboot_device(timeout=args.wait)
     log('[*] Resuming in fastboot mode on device: %s' % serial)
+    if dev.fastboot_getvar('is-userspace').lower() == 'yes':
+        raise UnlockError('Headset is in userspace fastbootd instead of bootloader fastboot; '
+                          'reboot to bootloader and retry with --resume-fastboot.')
     unlocked = dev.fastboot_getvar('unlocked')
     if unlocked != 'yes':
         raise UnlockError('fastboot reports bootloader NOT unlocked (unlocked=%r); refusing to flash.' % unlocked)
     cur_slot = dev.fastboot_getvar('current-slot').lstrip('_')
     if cur_slot not in ('a', 'b'):
         raise UnlockError('could not determine fastboot current-slot (got %r).' % cur_slot)
+    if dev.fastboot_getvar('slot-unbootable:%s' % cur_slot).lower() == 'yes':
+        raise UnlockError('fastboot reports slot %s is marked unbootable; refusing to flash.' % cur_slot)
     saved_matches = (saved is not None and saved.get('serial') == serial and saved.get('slot') == cur_slot
                      and saved.get('build') in unlock_core.ACCEPTED_BUILDS)
+    if saved_matches and saved.get('stage') == 'syspatch_in_progress':
+        raise UnlockError('Saved state indicates /system patching was interrupted before verification finished. '
+                          'Refusing to flash boot/vbmeta onto an unverified /system; boot Android if possible '
+                          'and re-run without --resume-fastboot.')
     if args.build:
+        if saved_matches and args.build != saved['build']:
+            raise UnlockError('--build %s conflicts with saved pending flash build %s for slot %s; '
+                              'refusing to flash mismatched images.' % (args.build, saved['build'], cur_slot))
         build = args.build
         misc_zero = bool(saved.get('misc_zero')) if (saved_matches and saved.get('build') == build) else False
     elif saved_matches:
@@ -130,9 +142,14 @@ def run_unlock(dev, log, args):
     saved = dev.load_pending_flash()
     if args.resume_fastboot:
         return run_fastboot_resume(dev, log, args, saved=saved)
-    if saved and (not dev.serial or dev.serial == saved.get('serial')) and not dev.list_adb():
+    if (saved and (not dev.serial or dev.serial == saved.get('serial'))
+            and not any(s == saved.get('serial') for s, _ in dev.list_adb())):
         fb_devs, fb_no_perm = dev._list_fastboot_status()
         if any(s == saved.get('serial') for s, _ in fb_devs):
+            if saved.get('stage') == 'syspatch_in_progress':
+                raise UnlockError(
+                    'Headset is in fastboot, but /system patching was interrupted before verification completed. '
+                    'Refusing to auto-flash boot/vbmeta onto a potentially incomplete /system.')
             dev.serial = saved['serial']
             log('[*] Detected headset in fastboot from an interrupted run; resuming flash...')
             return run_fastboot_resume(dev, log, args, saved=saved)
@@ -216,10 +233,17 @@ def run_unlock(dev, log, args):
         log('[+] Bootloader unlock + critical unlock written and verified (0x1f).')
 
     log('')
-    if not already_patched:
-        dev.save_pending_flash(slot, build, misc_zero)
+    if not already_patched and sp_plan['status'] != 'already':
+        dev.save_pending_flash(slot, build, misc_zero, stage='syspatch_in_progress')
     log('[*] Applying /system boot fix (4-block patch)...')
-    dev.apply_syspatch(slot, build, preflight=sp_plan)
+    try:
+        dev.apply_syspatch(slot, build, preflight=sp_plan)
+    except Exception:
+        if not already_patched and sp_plan['status'] != 'already' and getattr(dev, '_last_syspatch_clean', False):
+            dev.clear_pending_flash()
+        raise
+    if not already_patched:
+        dev.save_pending_flash(slot, build, misc_zero, stage='syspatch_verified')
 
     log('')
     if already_patched:
