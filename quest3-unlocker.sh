@@ -2,13 +2,14 @@
 set -eu
 
 SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+HOME_DIR="${HOME:-/tmp}"
 if [ -n "${XDG_DATA_HOME:-}" ]; then
     case "$XDG_DATA_HOME" in
         /*) DATA_DIR="$XDG_DATA_HOME/Quest3Unlocker" ;;
-        *) DATA_DIR="$HOME/.local/share/Quest3Unlocker" ;;
+        *) DATA_DIR="$HOME_DIR/.local/share/Quest3Unlocker" ;;
     esac
 else
-    DATA_DIR="$HOME/.local/share/Quest3Unlocker"
+    DATA_DIR="$HOME_DIR/.local/share/Quest3Unlocker"
 fi
 
 AUTO_YES=0
@@ -201,7 +202,7 @@ install_python3() {
 
 PY_BIN=$(find_python3 || true)
 if [ -z "$PY_BIN" ]; then
-    install_python3
+    install_python3 || true
     PY_BIN=$(find_python3 || true)
 fi
 

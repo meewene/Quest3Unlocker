@@ -762,7 +762,7 @@ def _line_grants_access(line, user_ctx, uaccess_active, group_gid_fn, mode_re, o
     pending_groups = set()
     uaccess_inactive = False
     mm = mode_re.search(line)
-    if mm and mm.group(1) == '666':
+    if mm and int(mm.group(1)[2]) >= 6:
         granted = True
     mo = owner_re.search(line)
     if mo and user_ctx.get('username') and mo.group(1) == user_ctx['username']:
@@ -942,7 +942,8 @@ def build_udev_install_script(rules_text, rule_path=UDEV_RULE_PATH):
         'if command -v udevadm >/dev/null 2>&1; then '
         'udevadm control --reload-rules && '
         'udevadm trigger --subsystem-match=usb --attr-match=idVendor=2833 && '
-        'udevadm trigger --subsystem-match=usb --attr-match=idVendor=18d1; fi',
+        'udevadm trigger --subsystem-match=usb --attr-match=idVendor=18d1 && '
+        'udevadm settle --timeout=5; fi',
     ]
     return '; '.join(lines)
 
@@ -1428,8 +1429,10 @@ def install_python_deps(res_root, data_dir=None, from_source=False, log=print):
     venv_dir = preferred_venv_dir(res_root, data)
     vpy = os.path.join(venv_dir, 'bin', 'python')
     venv_ok = False
+    created_venv = False
     try:
         if not os.path.isfile(vpy):
+            created_venv = not os.path.exists(venv_dir)
             log('[*] Creating Python virtual environment at %s ...' % venv_dir)
             subprocess.check_call([sys.executable, '-m', 'venv', venv_dir])
         rc_pip, _, _ = _run_quick([vpy, '-m', 'pip', '--version'], timeout=15)
@@ -1452,7 +1455,7 @@ def install_python_deps(res_root, data_dir=None, from_source=False, log=print):
         log('[+] Python dependencies verified in %s' % venv_dir)
         return vpy
     except Exception as venv_err:
-        if os.path.isdir(venv_dir) and not venv_ok:
+        if created_venv and os.path.isdir(venv_dir) and not venv_ok:
             shutil.rmtree(venv_dir, ignore_errors=True)
         log('[!] venv setup unavailable (%s); trying user-local pylibs target...' % venv_err)
 
