@@ -4,16 +4,18 @@ import argparse
 import datetime
 import os
 import sys
+import tempfile
 import traceback
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 if HERE not in sys.path:
     sys.path.insert(0, HERE)
 
+import linux_env
 import rop_unlock
 import selftest
 import unlock_core
-from unlock_core import UnlockError, QuestDevice, app_data_dir
+from unlock_core import UnlockError, QuestDevice, app_data_dir, resource_root
 
 BANNER = r"""
   ___                  _   _____ _   _           _            _
@@ -27,8 +29,11 @@ BANNER = r"""
 
 class Logger:
     def __init__(self):
-        log_dir = os.path.join(app_data_dir(), 'logs')
-        os.makedirs(log_dir, exist_ok=True)
+        try:
+            log_dir = os.path.join(app_data_dir(), 'logs')
+            os.makedirs(log_dir, exist_ok=True)
+        except OSError:
+            log_dir = tempfile.gettempdir()
         self.path = os.path.join(log_dir, 'unlock-%s.log'
                                  % datetime.datetime.now().strftime('%Y%m%d-%H%M%S'))
         self._f = open(self.path, 'a', encoding='utf-8')
@@ -125,11 +130,16 @@ def run_unlock(dev, log, args):
     if args.resume_fastboot:
         return run_fastboot_resume(dev, log, args, saved=saved)
     if saved and (not dev.serial or dev.serial == saved.get('serial')) and not dev.list_adb():
-        fb_devs = dev.list_fastboot()
+        fb_devs, fb_no_perm = dev._list_fastboot_status()
         if any(s == saved.get('serial') for s, _ in fb_devs):
             dev.serial = saved['serial']
             log('[*] Detected headset in fastboot from an interrupted run; resuming flash...')
             return run_fastboot_resume(dev, log, args, saved=saved)
+        if fb_no_perm:
+            raise UnlockError(
+                'Detected a fastboot device from an interrupted run, but Linux USB permissions deny access. '
+                'Run "./quest3-unlocker.sh --setup" to install udev rules for VIDs 2833/18d1, '
+                'then re-run with --resume-fastboot.')
     serial = dev.wait_for_device(timeout=args.wait)
     log('[*] Using adb device: %s' % serial)
     model = dev.getprop('ro.product.model')
@@ -242,6 +252,9 @@ def main(argv=None):
         prog='Quest3Unlocker',
         description='Unlock Meta Quest 3 (build 5314) bootloader and apply the Android boot fix.')
     ap.add_argument('--check', action='store_true', help='run offline self-test (no headset needed)')
+    ap.add_argument('--setup', action='store_true', help='check and install Linux host dependencies and udev rules')
+    ap.add_argument('--from-source', action='store_true',
+                    help='with --setup, build adb/fastboot and Python native deps from source')
     ap.add_argument('--yes', action='store_true', help='skip the confirmation prompt')
     ap.add_argument('--no-pause', action='store_true', help='do not wait for Enter before exiting')
     ap.add_argument('--wait', type=int, default=90,
@@ -253,6 +266,37 @@ def main(argv=None):
     ap.add_argument('--build', choices=unlock_core.ACCEPTED_BUILDS, default=None,
                     help='explicit build id when resuming in fastboot without saved state')
     args = ap.parse_args(argv)
+    data_dir = app_data_dir(create=False)
+    if argv is None:
+        linux_env.maybe_reexec_venv(resource_root(), data_dir=data_dir)
+    else:
+        linux_env.ensure_pylibs_on_path(data_dir)
+
+    if args.setup:
+        print(BANNER)
+        try:
+            res = linux_env.run_setup(
+                resource_root(),
+                data_dir=data_dir,
+                auto_yes=args.yes,
+                from_source=args.from_source,
+                log=print,
+            )
+            if res['ok']:
+                print('\nSETUP COMPLETE')
+                rc = 0
+            else:
+                print('\nSETUP INCOMPLETE: resolve the [!!] items above and re-run --setup')
+                rc = 1
+        except KeyboardInterrupt:
+            print('\n[!] Setup interrupted by user.')
+            rc = 130
+        except Exception as e:
+            traceback.print_exc()
+            print('\nSETUP FAILED: %s' % e)
+            rc = 1
+        pause_if_needed(args)
+        return rc
 
     if args.check:
         print(BANNER)
@@ -274,6 +318,23 @@ def main(argv=None):
     rc = 0
     dev = None
     try:
+        interactive = bool(sys.stdin and sys.stdin.isatty())
+        pf = linux_env.preflight_host(
+            resource_root(),
+            data_dir=app_data_dir(),
+            log=log,
+            interactive=interactive,
+            auto_yes=args.yes,
+            from_source=args.from_source,
+        )
+        if pf.get('venv_python') and os.path.abspath(pf['venv_python']) != os.path.abspath(sys.executable):
+            if argv is None and os.environ.get('Q3_REEXEC') != '1':
+                log.close()
+                env = dict(os.environ)
+                env['Q3_REEXEC'] = '1'
+                os.execve(pf['venv_python'], [pf['venv_python']] + list(sys.argv), env)
+        if not pf['ok']:
+            raise UnlockError('Host dependency preflight failed; resolve the [!!] items above or run with --setup.')
         if not confirm_or_exit(args, log):
             log('[*] Cancelled (nothing was changed).')
             return 1

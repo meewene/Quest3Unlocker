@@ -1,12 +1,4 @@
 #!/usr/bin/env python3
-"""Build dist/Quest3Unlocker.exe as a single self-contained Windows executable.
-
-Usage:
-    python build.py
-
-Requirements: Python 3.14 (64-bit) with pyinstaller, unicorn, lief installed.
-Output: dist/Quest3Unlocker.exe
-"""
 import os
 import shutil
 import subprocess
@@ -19,9 +11,15 @@ BUILD = os.path.join(HERE, 'build')
 
 
 def main():
-    sep = ';' if os.name == 'nt' else ':'
-    # Do not ship stale bytecode inside the tw data directory.
-    for root, dirs, files in os.walk(SRC):
+    try:
+        import PyInstaller
+        _ = PyInstaller
+    except ImportError:
+        raise SystemExit('PyInstaller is not installed. Run: %s -m pip install -r requirements-build.txt' % sys.executable)
+
+    is_win = os.name == 'nt'
+    sep = ';' if is_win else ':'
+    for root, dirs, _ in os.walk(SRC):
         for d in list(dirs):
             if d == '__pycache__':
                 shutil.rmtree(os.path.join(root, d), ignore_errors=True)
@@ -32,7 +30,6 @@ def main():
         '--noconfirm', '--clean',
         '--onefile', '--console',
         '--name', 'Quest3Unlocker',
-        '--icon', os.path.join(SRC, 'assets', 'meta.ico'),
         '--distpath', DIST,
         '--workpath', BUILD,
         '--specpath', BUILD,
@@ -42,13 +39,26 @@ def main():
         '--hidden-import', 'unicorn.arm64_const',
         '--exclude-module', 'tkinter',
         '--exclude-module', 'capstone',
-        '--add-data', '%s%sassets' % (os.path.join(SRC, 'assets'), sep),
         '--add-data', '%s%stw' % (os.path.join(SRC, 'tw'), sep),
-        os.path.join(SRC, 'main.py'),
     ]
+    if is_win:
+        cmd += [
+            '--icon', os.path.join(SRC, 'assets', 'meta.ico'),
+            '--add-data', '%s%sassets' % (os.path.join(SRC, 'assets'), sep),
+        ]
+    else:
+        for rel in ('tiramisu', 'device', 'images', 'syspatch.json'):
+            src_p = os.path.join(SRC, 'assets', rel)
+            dst_p = 'assets' if os.path.isfile(src_p) else os.path.join('assets', rel)
+            cmd += ['--add-data', '%s%s%s' % (src_p, sep, dst_p)]
+        linux_bin = os.path.join(SRC, 'assets', 'bin', 'linux')
+        if os.path.isdir(linux_bin):
+            cmd += ['--add-data', '%s%s%s' % (linux_bin, sep, os.path.join('assets', 'bin', 'linux'))]
+
+    cmd.append(os.path.join(SRC, 'main.py'))
     print('Running:', ' '.join(cmd), flush=True)
     subprocess.check_call(cmd)
-    exe = os.path.join(DIST, 'Quest3Unlocker.exe')
+    exe = os.path.join(DIST, 'Quest3Unlocker.exe' if is_win else 'Quest3Unlocker')
     if not os.path.exists(exe):
         raise SystemExit('build failed: %s not found' % exe)
     print('\nBuilt %s (%d bytes)' % (exe, os.path.getsize(exe)), flush=True)

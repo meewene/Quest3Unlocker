@@ -7,6 +7,7 @@ import struct
 import sys
 import zlib
 
+import linux_env
 import rop_unlock
 import unlock_core
 
@@ -20,12 +21,32 @@ def run_check(log=print):
     res = unlock_core.resource_root()
     ok = 0
 
-    # 1. binaries / helper assets
-    for name in ('adb.exe', 'fastboot.exe', 'AdbWinApi.dll', 'AdbWinUsbApi.dll', 'libwinpthread-1.dll'):
-        p = os.path.join(res, 'assets', 'bin', name)
-        _require(os.path.exists(p) and os.path.getsize(p) > 0, 'missing bin asset ' + name)
-    ok += 1
-    log('[ok] adb/fastboot binaries present')
+    if linux_env.is_windows():
+        for name in ('adb.exe', 'fastboot.exe', 'AdbWinApi.dll', 'AdbWinUsbApi.dll', 'libwinpthread-1.dll'):
+            p = os.path.join(res, 'assets', 'bin', name)
+            _require(os.path.exists(p) and os.path.getsize(p) > 0, 'missing bin asset ' + name)
+        ok += 1
+        log('[ok] adb/fastboot binaries present')
+    else:
+        data_dir = unlock_core.app_data_dir(create=False)
+        adb_p = linux_env.resolve_host_tool('adb', res_root=res, data_dir=data_dir)
+        fb_p = linux_env.resolve_host_tool('fastboot', res_root=res, data_dir=data_dir)
+        adb_ok, adb_msg = linux_env.check_adb_binary(adb_p)
+        _require(adb_ok, 'Linux adb check failed: %s (run --setup)' % adb_msg)
+        fb_ok, fb_msg, _ = linux_env.check_fastboot_binary(fb_p)
+        _require(fb_ok, 'Linux fastboot check failed: %s (run --setup)' % fb_msg)
+        ok += 1
+        log('[ok] adb/fastboot binaries verified (%s, %s)' % (adb_p, fb_p))
+        if linux_env.is_linux():
+            report = linux_env.audit_environment(res, data_dir=data_dir, check_usb=False)
+            env = report['env']
+            pm_name = env['pm']['name'] if env['pm'] else 'none (source mode)'
+            esc_name = env['escalator']['name'] or 'none'
+            log('[--] Linux host: arch=%s libc=%s distro=%s pm=%s priv=%s devmgr=%s'
+                % (env['arch'], env['libc'], env['distro'], pm_name, esc_name, env['dev_mgr']))
+            for item in report['items']:
+                if item['severity'] == 'warn':
+                    log('[--] %s: %s (run --setup before unlocking)' % (item['id'], item['message']))
 
     for name in ('libtiramisu.so', 'tiramisu-root', 'ksud', 'kernelsu-quest.ko', 'SukiSU_Nova.apk'):
         p = os.path.join(res, 'assets', 'tiramisu', name)

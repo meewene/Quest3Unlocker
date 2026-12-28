@@ -16,6 +16,7 @@ import tempfile
 import time
 import zlib
 
+import linux_env
 import rop_unlock
 
 PORT = 39527
@@ -33,11 +34,8 @@ def resource_root():
     return os.path.dirname(os.path.abspath(__file__))
 
 
-def app_data_dir():
-    base = os.environ.get('LOCALAPPDATA') or os.path.expanduser('~')
-    d = os.path.join(base, 'Quest3Unlocker')
-    os.makedirs(d, exist_ok=True)
-    return d
+def app_data_dir(create=True):
+    return linux_env.default_app_data_dir(create=create)
 
 
 def file_sha256(path):
@@ -101,13 +99,18 @@ class QuestDevice:
         self.log = log
         self.res = resources or resource_root()
         self.bin_dir = os.path.join(self.res, 'assets', 'bin')
-        self.adb_exe = os.path.join(self.bin_dir, 'adb.exe')
-        self.fastboot_exe = os.path.join(self.bin_dir, 'fastboot.exe')
+        data_dir = app_data_dir()
+        self.adb_exe = linux_env.resolve_host_tool('adb', res_root=self.res, data_dir=data_dir)
+        self.fastboot_exe = linux_env.resolve_host_tool('fastboot', res_root=self.res, data_dir=data_dir)
+        if not self.adb_exe:
+            raise UnlockError('adb binary not found. Run with --setup to install Android Platform-Tools.')
+        if not self.fastboot_exe:
+            raise UnlockError('fastboot binary not found. Run with --setup to install Android Platform-Tools.')
         self.serial = serial
         self.root_mode = None
         self.su_path = 'su'
         self._cc_port = PORT
-        self.work_dir = os.path.join(app_data_dir(), 'work')
+        self.work_dir = os.path.join(data_dir, 'work')
         os.makedirs(self.work_dir, exist_ok=True)
 
     # ------------------------------------------------------------------ adb
@@ -125,9 +128,11 @@ class QuestDevice:
             line = line.strip()
             if not line or line.startswith('List of devices') or line.startswith('*'):
                 continue
-            parts = line.split()
+            parts = line.split(None, 1)
             if len(parts) >= 2:
-                entries.append((parts[0], parts[1]))
+                rest = parts[1].strip()
+                state = 'no permissions' if rest.lower().startswith('no permissions') else rest.split()[0]
+                entries.append((parts[0], state))
         return entries
 
     def shell_text(self, cmd, timeout=20):
@@ -154,14 +159,17 @@ class QuestDevice:
         t0 = time.time()
         last_note = 0.0
         saw_unauth = False
+        saw_no_perm = False
         while time.time() - t0 < timeout:
             entries = self.list_adb()
             if self.serial:
                 ready = [s for s, st in entries if s == self.serial and st == 'device']
                 unauth = [s for s, st in entries if s == self.serial and st == 'unauthorized']
+                no_perm = [s for s, st in entries if s == self.serial and st == 'no permissions']
             else:
                 ready = [s for s, st in entries if st == 'device']
                 unauth = [s for s, st in entries if st == 'unauthorized']
+                no_perm = [s for s, st in entries if st == 'no permissions']
             if len(ready) == 1:
                 self.serial = ready[0]
                 return self.serial
@@ -179,6 +187,10 @@ class QuestDevice:
                                       % ', '.join(quests))
                 raise UnlockError('Multiple adb devices connected (%s) and none reported model %r. '
                                   'Disconnect extra devices or pass --serial.' % (', '.join(ready), MODEL_NAME))
+            if no_perm and not saw_no_perm:
+                saw_no_perm = True
+                self.log('[!] Headset is connected but Linux USB permissions deny access (adb: no permissions).')
+                self.log('    Run "./quest3-unlocker.sh --setup" to install udev rules, then replug the headset.')
             if unauth and not saw_unauth:
                 saw_unauth = True
                 self.log('[!] Headset is connected but USB debugging is not authorized.')
@@ -186,11 +198,16 @@ class QuestDevice:
             now = time.time() - t0
             if now - last_note >= 15:
                 last_note = now
-                if not entries and not saw_unauth:
+                if not entries and not saw_unauth and not saw_no_perm:
                     self.log('[*] Waiting for a Quest 3 in USB debugging mode... (%.0fs)' % now)
                 elif entries:
                     self.log('[*] Waiting for authorized adb device (states: %s)...' % ', '.join('%s:%s' % e for e in entries))
             time.sleep(2)
+        if saw_no_perm:
+            raise UnlockError(
+                'ADB device is connected but denied by Linux USB permissions (no permissions). '
+                'Run "./quest3-unlocker.sh --setup" to install udev rules for VIDs 2833/18d1, '
+                'replug the headset, and try again.')
         if self.serial:
             raise UnlockError('Authorized adb device %r not found within %ds.' % (self.serial, timeout))
         raise UnlockError(
@@ -198,13 +215,25 @@ class QuestDevice:
             'headset and accept the "Allow USB debugging" prompt, then run again.')
 
     # ----------------------------------------------------------------- fastboot
-    def list_fastboot(self):
+    def _list_fastboot_status(self):
         rc, out, err = run_process([self.fastboot_exe, 'devices'], timeout=15)
         entries = []
-        for line in out.splitlines():
-            parts = line.split()
+        no_perm = False
+        for line in (out + '\n' + err).splitlines():
+            s = line.strip()
+            if not s:
+                continue
+            low = s.lower()
+            if 'no permissions' in low or s.startswith('????????????'):
+                no_perm = True
+                continue
+            parts = s.split()
             if len(parts) >= 2 and parts[1] == 'fastboot':
                 entries.append((parts[0], parts[1]))
+        return entries, no_perm
+
+    def list_fastboot(self):
+        entries, _ = self._list_fastboot_status()
         return entries
 
     def fastboot_serial_present(self):
@@ -213,8 +242,9 @@ class QuestDevice:
     def wait_for_fastboot_device(self, timeout=90):
         t0 = time.time()
         last_note = 0.0
+        no_perm_since = None
         while time.time() - t0 < timeout:
-            entries = self.list_fastboot()
+            entries, no_perm = self._list_fastboot_status()
             if self.serial:
                 if any(s == self.serial for s, _ in entries):
                     time.sleep(0.5)
@@ -226,12 +256,27 @@ class QuestDevice:
             elif len(entries) > 1:
                 serials = ', '.join(s for s, _ in entries)
                 raise UnlockError('Multiple fastboot devices connected (%s). Re-run with --serial <serial>.' % serials)
+            if no_perm:
+                if no_perm_since is None:
+                    no_perm_since = time.time()
+                    self.log('[!] Fastboot device detected but Linux USB permissions deny access (no permissions).')
+                elif time.time() - no_perm_since >= 4:
+                    raise UnlockError(
+                        'Quest 3 is in fastboot mode, but Linux USB permissions deny fastboot access. '
+                        'Run "./quest3-unlocker.sh --setup" to install udev rules for VIDs 2833/18d1, '
+                        'then re-run with --resume-fastboot.')
+            else:
+                no_perm_since = None
             now = time.time() - t0
             if now - last_note >= 15:
                 last_note = now
                 self.log('[*] Waiting for a Quest 3 in fastboot mode... (%.0fs)' % now)
             time.sleep(1)
-        raise UnlockError('No fastboot device found within %ds. Connect the Quest 3 in fastboot mode and check Windows fastboot USB drivers.' % timeout)
+        hint = ('check Windows fastboot USB drivers.'
+                if linux_env.is_windows()
+                else 'verify Linux USB/udev permissions (run --setup) and cable connection.')
+        raise UnlockError('No fastboot device found within %ds. Connect the Quest 3 in fastboot mode and %s'
+                          % (timeout, hint))
 
     def fastboot_getvar(self, name, timeout=20):
         rc, out, err = self.fb(['getvar', name], timeout=timeout)
@@ -274,10 +319,23 @@ class QuestDevice:
 
     def wait_fastboot(self, timeout=90):
         t0 = time.time()
+        no_perm_since = None
         while time.time() - t0 < timeout:
-            if self.fastboot_serial_present():
+            entries, no_perm = self._list_fastboot_status()
+            if any(s == self.serial for s, _ in entries):
                 time.sleep(0.5)
                 return True
+            if no_perm:
+                if no_perm_since is None:
+                    no_perm_since = time.time()
+                    self.log('[!] Fastboot device detected but Linux USB permissions deny access (no permissions).')
+                elif time.time() - no_perm_since >= 4:
+                    raise UnlockError(
+                        'Headset entered fastboot mode, but Linux USB permissions deny fastboot access. '
+                        'Run "./quest3-unlocker.sh --setup" to install udev rules for VIDs 2833/18d1, '
+                        'then re-run with --resume-fastboot.')
+            else:
+                no_perm_since = None
             time.sleep(1)
         return False
 
@@ -816,9 +874,11 @@ class QuestDevice:
         if not self.wait_fastboot(timeout):
             rb_msg = (rb_out + ' ' + rb_err).strip()[-200:]
             extra = (' (rb_bl rc=%s out=%r)' % (rb_rc, rb_msg)) if rb_msg else ''
-            raise UnlockError('headset did not enter fastboot mode within %ds%s (on Windows, verify the '
-                              'fastboot USB driver is installed, then re-run with --resume-fastboot)'
-                              % (timeout, extra))
+            hint = ('on Windows, verify the fastboot USB driver is installed'
+                    if linux_env.is_windows()
+                    else 'on Linux, verify USB/udev permissions for VIDs 2833/18d1 via --setup')
+            raise UnlockError('headset did not enter fastboot mode within %ds%s (%s, then re-run with --resume-fastboot)'
+                              % (timeout, extra, hint))
         self.log('[+] Headset is in fastboot mode (serial %s).' % self.serial)
 
     def _fb_checked(self, res, label, require_okay=True):

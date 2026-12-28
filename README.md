@@ -1,8 +1,8 @@
 # Quest3Unlocker
 
-Single-file Windows tool that unlocks the bootloader of a **Meta Quest 3 on Horizon OS build `53145330037100520` / `53145330044500520`** (display id `UP1A.231005.007.A1`) and applies the Android boot / root fix, so the headset boots normally with root, permissive SELinux and unlocked verified boot.
+Cross-platform (Linux & Windows) tool that unlocks the bootloader of a **Meta Quest 3 on Horizon OS build `53145330037100520` / `53145330044500520`** (display id `UP1A.231005.007.A1`) and applies the Android boot / root fix, so the headset boots normally with root, permissive SELinux and unlocked verified boot.
 
-Offline self-test (`Quest3Unlocker.exe --check`, no headset required):
+Offline self-test (`./quest3-unlocker.sh --check` on Linux or `Quest3Unlocker.exe --check` on Windows, no headset required):
 
 ```text
 [ok] adb/fastboot binaries present
@@ -64,13 +64,27 @@ The tool refuses any other model or build **before changing anything**. Do not t
 
 ## Requirements
 
-- Windows 10/11 x64 PC, a USB data cable (data-capable, not charge-only); internet is not required at run time.
+- **Linux** (any distro, init system, or libc; distro-agnostic POSIX launcher `./quest3-unlocker.sh` auto-detects package manager or source fallback, `doas`/`sudo`/`run0`/`pkexec`/`su`, and `udev`/`eudev`/`mdev`/`devtmpfs`) **or** **Windows 10/11 x64 PC**, plus a USB data cable (data-capable, not charge-only). Internet is only needed during initial Linux dependency setup if dependencies are missing; not required at unlock time.
 - Meta Quest 3 on build `53145330037100520` or `53145330044500520` (see above).
 - **Developer Mode** enabled (Meta Horizon phone app -> headset settings -> Developer Mode) and **USB debugging** turned on (headset **Settings -> System -> Developer -> USB Debugging**).
 - Headset booted to the home screen and unlocked; when prompted in the headset, tap **Allow** on the *Allow USB debugging?* dialog.
 - Keep the headset connected to USB until the tool prints **SUCCESS**. Do not unplug during flashing.
 
 ## Usage
+
+### Linux
+
+Run the POSIX launcher from the repository root (works with `/bin/sh` on any distro/init):
+
+```sh
+./quest3-unlocker.sh --setup   # check and install all host deps + USB udev rules (optional; also runs automatically if anything is missing)
+./quest3-unlocker.sh --check   # offline self-test (no headset needed)
+./quest3-unlocker.sh           # run the unlocker
+```
+
+Before touching the headset, the tool runs a full host preflight check (`python3` stdlib, `unicorn` ARM64, `lief` ELF parsing, `adb`, `fastboot` with `--disable-verity`/`--disable-verification`, bundled assets, writable disk space, localhost TCP bridge port, `adb` server, and Linux USB/udev permissions for vendor IDs `2833` and `18d1`). If anything is missing, it suggests the exact command for your detected package manager and privilege escalator (`doas`, `sudo`, `run0`, `pkexec`, `su`, etc.), or installs/builds straight from source when no package manager is present (`--from-source` forces source builds).
+
+### Windows
 
 1. Download `Quest3Unlocker.exe` from the [release page](https://github.com/GoshaByte/Quest3Unlocker/releases/tag/v1.0.0) and verify its SHA-256.
 2. Double-click `Quest3Unlocker.exe` (or run it from a terminal).
@@ -87,15 +101,17 @@ Command-line options:
 
 | Option | Meaning |
 | --- | --- |
+| `--setup` | Check all Linux host dependencies and interactively install/configure missing packages, local venv (`unicorn`/`lief`), `adb`/`fastboot`, and USB udev rules. |
+| `--from-source` | With `--setup`, build `adb`/`fastboot` and Python native deps from source instead of using a package manager or prebuilt binaries. |
 | `--check` | Offline self-test of all bundled assets, hashes, syspatch data and ROP chain builders (no headset needed). |
-| `--yes` | Skip the `YES` confirmation prompt. |
+| `--yes` | Skip the `YES` confirmation prompt (and auto-accept `--setup` prompts). |
 | `--no-pause` | Do not wait for Enter before closing (useful for scripts). |
 | `--wait N` | Seconds to wait for an authorized adb device (default 90). |
 | `--serial ID` | Target a specific ADB/fastboot device serial when multiple devices are connected. |
 | `--resume-fastboot` | Resume flashing `vbmeta`/`boot` directly when the headset is already in fastboot mode after an interrupted run. |
 | `--build ID` | Explicit build id (`53145330037100520` or `53145330044500520`) for `--resume-fastboot` if no saved state is present. |
 
-Logs are written to `%LOCALAPPDATA%\Quest3Unlocker\logs\unlock-<date>-<time>.log`.
+Logs are written to `~/.local/share/Quest3Unlocker/logs/unlock-<date>-<time>.log` (or `$XDG_DATA_HOME/Quest3Unlocker/logs/`) on Linux, and `%LOCALAPPDATA%\Quest3Unlocker\logs\unlock-<date>-<time>.log` on Windows.
 
 ## What it does
 
@@ -122,11 +138,12 @@ Re-running the tool is safe: finished steps are detected and skipped. On an alre
 - **Verified ROP writes**: stage-0 pivot, keymaster base and leaked pointers are cross-checked; write target must be sector 0 (`OVR0`, length `0xA28`, only header/flag bytes non-zero); only byte 8 may change; a failed check triggers one exact revert.
 - **Verified system patch**: whole-partition SHA-256 must match the known 5314 stock image (or the patch blocks must already be patched); each of the 4 blocks is checked before and read back after writing; the final whole-partition SHA-256 must match the reference patched image.
 - **Fastboot guard**: requires `unlocked: yes` in fastboot and matching `current-slot`; asserts `OKAY` for each flash step.
-- **Windows-safe subprocess handling**: adb/fastboot output is captured via temp files (no inherited-pipe hangs).
+- **Cross-platform safe subprocess handling**: adb/fastboot output is captured via temp files (no inherited-pipe hangs on Linux or Windows).
 
 ## Troubleshooting
 
-- **"Waiting for a Quest 3 in USB debugging mode..."** — make sure Developer Mode + USB Debugging are enabled, the cable supports data, and the headset screen is unlocked. On Windows, accept any USB driver prompt.
+- **"Waiting for a Quest 3 in USB debugging mode..."** — make sure Developer Mode + USB Debugging are enabled, the cable supports data, and the headset screen is unlocked. On Linux, run `./quest3-unlocker.sh --setup` to verify udev rules for VIDs `2833` and `18d1`; on Windows, accept any USB driver prompt.
+- **"adb: no permissions" / fastboot `no permissions` (Linux)** — run `./quest3-unlocker.sh --setup` to install `/etc/udev/rules.d/51-quest3.rules` and reload udev (works with both `systemd-udevd` and `eudev`), then replug the headset. On systems without udev (`mdev`/`devtmpfs`), run with your privilege escalator (`doas`/`sudo`/`su`).
 - **"Headset is connected but USB debugging is not authorized"** — put on the headset and tap **Allow**.
 - **"Tiramisu did not produce root"** — the tool prints the tail of `/data/local/tmp/tira_now.log`. Reboot the headset normally, unlock it, keep USB debugging authorized, and run again.
 - **"does not match the expected 5314 stock image"** — the headset's `/system` is not the supported stock build. Nothing was written; do not force it.
@@ -134,7 +151,18 @@ Re-running the tool is safe: finished steps are detected and skipped. On an alre
 
 ## Building from source
 
-The source tree in this repository (and in `Quest3Unlocker-source.zip`) contains all bundled binaries and image assets needed to rebuild the exe. No external download step is required.
+The source tree in this repository (and in `Quest3Unlocker-source.zip`) contains all bundled device binaries and image assets needed to rebuild the standalone binary on Linux or Windows.
+
+Linux:
+
+```sh
+./quest3-unlocker.sh --setup --no-pause
+.venv/bin/python -m pip install -r requirements-build.txt
+.venv/bin/python build.py         # builds dist/Quest3Unlocker
+./dist/Quest3Unlocker --check
+```
+
+Windows:
 
 ```powershell
 # Python 3.14 x64
@@ -158,12 +186,14 @@ Both expect the original dumps in a local `dumps/` directory (override with the 
 
 ```
 quest3-unlocker/
-  build.py                 PyInstaller one-file build script
+  quest3-unlocker.sh       POSIX sh Linux launcher (auto-bootstraps Python / venv)
+  build.py                 PyInstaller one-file build script (Linux & Windows)
   requirements-build.txt   Python build dependencies
   README.md
   THIRD_PARTY_NOTICES.md
   src/
     main.py                console UI, argument handling, logging
+    linux_env.py           Linux/cross-platform detection, dependency audit, setup & source build fallback
     unlock_core.py         adb/fastboot plumbing, Tiramisu root, RPMB dump, syspatch, flashing, verification, cleanup
     rop_unlock.py          keymaster64 TCP bridge client, stage-0 probe, OVR0 ROP read/write + revert
     selftest.py            offline self-test (assets, hashes, ROP builders)
