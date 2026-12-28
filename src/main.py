@@ -168,7 +168,7 @@ def run_unlock(dev, log, args):
     slot = slot_suffix[1:]
     log('[*] Target: Quest 3 slot %s, build %s' % (slot, build))
 
-    dev.ensure_root()
+    dev.ensure_root(build=build)
 
     log('')
     log('[*] Reading RPMB OVR0 unlock flags via EL1 helper...')

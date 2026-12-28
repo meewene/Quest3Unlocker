@@ -39,7 +39,7 @@ The executable is unsigned. Windows SmartScreen or antivirus software may warn a
 | | |
 | --- | --- |
 | Headset | Meta Quest 3 (`ro.product.model` = `Quest 3`, device `eureka`) only |
-| Horizon OS build | `53145330037100520` **or** `53145330044500520` (`ro.build.version.incremental`) |
+| Horizon OS build | `53145330037100520` **or** `53145330044500520` (`ro.build.version.incremental`; bundled Tiramisu temporary root supports `53145330037100520` directly, while `53145330044500520` requires pre-existing root) |
 | Display id | `UP1A.231005.007.A1` |
 | Fingerprint | `oculus/eureka/eureka:14/UP1A.231005.007.A1/<build>:user/...` |
 
@@ -115,7 +115,7 @@ Logs are written to `~/.local/share/Quest3Unlocker/logs/unlock-<date>-<time>.log
 
 ## What it does
 
-1. **Temporary root** — deploys Tiramisu (kernel exploit) to the headset, or reuses an existing root (`adb shell` uid 0 / `su`).
+1. **Temporary root** — deploys Tiramisu (kernel exploit, build `53145330037100520`) to the headset, or reuses an existing root (`adb shell` uid 0 / `su`).
 2. **Bootloader + critical unlock** — talks to the live `keymaster64` TA through a bundled `cc_passthrough` bridge and writes the RPMB `OVR0` unlock flags using the proven stage-0 pivot + ROP write:
    - reads the OVR0 flags through the EL1 `rpmb_dump` helper first;
    - `0x1c -> 0x1d` (bootloader unlock) then `0x1d -> 0x1f` (critical unlock), skipping either step if its bit is already set, or the whole exploit if flags are already `0x1f`;

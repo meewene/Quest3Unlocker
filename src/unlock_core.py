@@ -21,6 +21,8 @@ import rop_unlock
 
 PORT = 39527
 ACCEPTED_BUILDS = ('53145330037100520', '53145330044500520')
+TIRAMISU_BUILDS = ('53145330037100520',)
+SU_CANDIDATES = ('/system/bin/su', 'su', '/data/local/tmp/su')
 MODEL_NAME = 'Quest 3'
 
 
@@ -346,7 +348,7 @@ class QuestDevice:
         if 'uid=0' in out:
             self.root_mode = 'shell'
             return True
-        for cand in ('/system/bin/su', 'su'):
+        for cand in SU_CANDIDATES:
             rc, out, err = self._run_adb(['shell', '%s -c id 2>&1' % cand], timeout=8)
             if 'uid=0' in out:
                 self.root_mode = 'su'
@@ -421,12 +423,17 @@ class QuestDevice:
         self.shell_text('chmod 755 /data/local/tmp/tiramisu_exp /data/local/tmp/.tiramisu/*', timeout=15)
         self.push_device_tools()
 
-    def ensure_root(self, timeout=150):
+    def ensure_root(self, timeout=150, build=None):
         if self.detect_root():
             self.log('[+] Root already available (%s).'
                      % ('persistent root adb shell' if self.root_mode == 'shell' else 'su'))
             self.push_device_tools()
             return
+        if build is not None and build not in TIRAMISU_BUILDS:
+            raise UnlockError(
+                'No root is currently available and bundled Tiramisu only supports build %s '
+                '(detected %s). Sideload %s or establish root first.'
+                % (', '.join(TIRAMISU_BUILDS), build, TIRAMISU_BUILDS[0]))
         self.log('[*] No root yet - deploying Tiramisu temporary root (takes ~30-90s)...')
         self.push_tiramisu_bundle()
         self.shell_text('pkill -x tiramisu_exp 2>/dev/null || true', timeout=10)
@@ -1114,7 +1121,7 @@ class QuestDevice:
         rc, out, err = self._run_adb(['shell', 'id'], timeout=15)
         if 'uid=0' in out:
             return True
-        for cand in ('/system/bin/su', 'su'):
+        for cand in SU_CANDIDATES:
             rc, out, err = self._run_adb(['shell', '%s -c id 2>&1' % cand], timeout=15)
             if 'uid=0' in out:
                 return True
