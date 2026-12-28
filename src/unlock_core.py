@@ -366,22 +366,31 @@ class QuestDevice:
 
     # --------------------------------------------------------------- RPMB
     def el1_rpmb_dump(self):
-        """Dump the first 8 MiB of RPMB via the EL1 helper (2 MiB file pulled)."""
         local = os.path.join(self.work_dir, 'rpmb_dump.bin')
         if os.path.exists(local):
             os.remove(local)
         code, out = self.root_capture(
+            'set -e\n'
             'echo 0 > /proc/sys/kernel/kptr_restrict\n'
             'rm -f /data/local/tmp/rpmb_dump.bin\n'
             'chmod 755 /data/local/tmp/rpmb_dump\n'
             '/data/local/tmp/rpmb_dump 8192\n'
-            'ls -l /data/local/tmp/rpmb_dump.bin', timeout=90)
-        rc, o, e = self.pull('/data/local/tmp/rpmb_dump.bin', local, timeout=60)
-        if not os.path.exists(local):
-            raise UnlockError('rpmb_dump produced no file (rc=%s out=%r err=%r)'
-                              % (code, out[-300:], (o + e)[-300:]))
-        with open(local, 'rb') as f:
-            b = f.read()
+            'chmod 644 /data/local/tmp/rpmb_dump.bin', timeout=90)
+        if code != 0:
+            raise UnlockError('rpmb_dump failed (rc=%s out=%r)' % (code, out[-300:]))
+        try:
+            rc, o, e = self.pull('/data/local/tmp/rpmb_dump.bin', local, timeout=60)
+            if rc != 0 or not os.path.exists(local):
+                raise UnlockError('pulling rpmb_dump.bin failed (rc=%s err=%r)'
+                                  % (rc, (o + e)[-300:]))
+            with open(local, 'rb') as f:
+                b = f.read()
+        finally:
+            try:
+                if os.path.exists(local):
+                    os.remove(local)
+            except OSError:
+                pass
         if len(b) != 2097152:
             raise UnlockError('bad RPMB dump size %d (expected 2097152); helper output: %r'
                               % (len(b), out[-300:]))
@@ -992,6 +1001,12 @@ class QuestDevice:
 
     # ------------------------------------------------------------ cleanup
     def cleanup(self):
+        local_rpmb = os.path.join(self.work_dir, 'rpmb_dump.bin')
+        try:
+            if os.path.exists(local_rpmb):
+                os.remove(local_rpmb)
+        except OSError:
+            pass
         if not self.root_mode:
             return
         script = (
