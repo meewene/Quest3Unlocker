@@ -110,7 +110,7 @@ def run_fastboot_resume(dev, log, args, saved=None):
     log('[*] Waiting for Android to boot (first boot can take 1-3 minutes)...')
     dev.wait_for_android_boot(timeout=300)
     log('[*] Verifying final state...')
-    ok, _ = dev.verify_final_state(cur_slot)
+    ok, _ = dev.verify_final_state(cur_slot, build)
     if not ok:
         raise UnlockError('Headset booted but final state verification failed; see [!!] lines above.')
     dev.clear_pending_flash()
@@ -215,7 +215,7 @@ def run_unlock(dev, log, args):
         log('[=] Headset is already running the fully patched state '
             '(unlock flags, /system patch, boot image and vbmeta flags all verified).')
         log('[*] Verifying final state on the current boot...')
-        ok, _ = dev.verify_final_state(slot)
+        ok, _ = dev.verify_final_state(slot, build)
         if not ok:
             raise UnlockError('Headset looks patched but final state verification failed; see log above.')
         dev.clear_pending_flash()
@@ -227,7 +227,7 @@ def run_unlock(dev, log, args):
     log('[*] Waiting for Android to boot (first boot can take 1-3 minutes)...')
     dev.wait_for_android_boot(timeout=300)
     log('[*] Verifying final state...')
-    ok, _ = dev.verify_final_state(slot)
+    ok, _ = dev.verify_final_state(slot, build)
     if not ok:
         raise UnlockError('Headset booted but final state verification failed; see [!!] lines above.')
     dev.clear_pending_flash()

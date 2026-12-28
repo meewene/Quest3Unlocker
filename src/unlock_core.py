@@ -956,37 +956,59 @@ class QuestDevice:
                 return True
         return False
 
-    def verify_final_state(self, slot, wait_ce=True):
+    def verify_final_state(self, slot, build=None, wait_ce=True):
         root_ok = self.is_root_now()
-        script = ('getprop sys.boot_completed; getprop ro.boot.slot_suffix; '
-                  'getprop ro.build.version.incremental; getprop ro.boot.flash.locked; '
-                  'getprop ro.boot.vbmeta.device_state; getprop ro.boot.verifiedbootstate; '
-                  'getprop ro.secure; getprop ro.debuggable; getenforce; getprop ro.crypto.state; '
-                  'getprop ro.crypto.type; getprop sys.user.0.ce_available; cat /proc/cmdline')
+        props = (
+            ('boot_completed', 'getprop sys.boot_completed'),
+            ('slot_suffix', 'getprop ro.boot.slot_suffix'),
+            ('build', 'getprop ro.build.version.incremental'),
+            ('flash_locked', 'getprop ro.boot.flash.locked'),
+            ('vb_state', 'getprop ro.boot.vbmeta.device_state'),
+            ('vb_color', 'getprop ro.boot.verifiedbootstate'),
+            ('ro_secure', 'getprop ro.secure'),
+            ('ro_debuggable', 'getprop ro.debuggable'),
+            ('enforce', 'getenforce'),
+            ('crypto_state', 'getprop ro.crypto.state'),
+            ('crypto_type', 'getprop ro.crypto.type'),
+            ('ce_available', 'getprop sys.user.0.ce_available'),
+            ('cmdline', 'cat /proc/cmdline'),
+        )
+        script = '; '.join(
+            'printf "__Q3_%s__=%%s\\n" "$(%s 2>/dev/null | tr "\\r\\n" "  ")"' % (k, cmd)
+            for k, cmd in props)
         rc, out, err = self._run_adb(['shell', script], timeout=20)
-        lines = [x.strip() for x in out.replace('\r', '').splitlines()]
-        while len(lines) < 13:
-            lines.append('')
-        vb_state = lines[4]
+        vals = {}
+        for line in out.replace('\r', '').splitlines():
+            if line.startswith('__Q3_') and '__=' in line:
+                k, v = line.split('__=', 1)
+                vals[k[5:]] = v.strip()
+        vb_state = vals.get('vb_state', '')
+        got_build = vals.get('build', '')
+        build_ok = (got_build == build) if build is not None else (got_build in ACCEPTED_BUILDS)
+        build_label = (('build = %s (got %s)' % (build, got_build))
+                       if build is not None else ('build supported (%s)' % got_build))
         checks = [
             ('root shell available (adb shell uid=0 or su)', root_ok),
-            ('sys.boot_completed=1', lines[0] == '1'),
-            ('active slot = _%s (got %s)' % (slot, lines[1]), lines[1] == '_%s' % slot),
-            ('build supported (%s)' % lines[2], lines[2] in ACCEPTED_BUILDS),
-            ('ro.boot.flash.locked=0', lines[3] == '0'),
-            ('ro.boot.verifiedbootstate=orange', lines[5] == 'orange'),
+            ('sys.boot_completed=1', vals.get('boot_completed') == '1'),
+            ('active slot = _%s (got %s)' % (slot, vals.get('slot_suffix', '')),
+             vals.get('slot_suffix') == '_%s' % slot),
+            (build_label, build_ok),
+            ('ro.boot.flash.locked=0', vals.get('flash_locked') == '0'),
+            ('ro.boot.verifiedbootstate=orange', vals.get('vb_color') == 'orange'),
             ('vbmeta device state unlocked (got %r)' % (vb_state or 'n/a'), vb_state in ('', 'unlocked')),
-            ('ro.secure=0', lines[6] == '0'),
-            ('ro.debuggable=1', lines[7] == '1'),
-            ('SELinux permissive (got %s)' % lines[8], lines[8].lower() == 'permissive'),
-            ('ro.crypto.state=encrypted (got %s)' % lines[9], lines[9] == 'encrypted'),
-            ('kernel cmdline enforcing=0', 'enforcing=0' in lines[12]),
+            ('ro.secure=0', vals.get('ro_secure') == '0'),
+            ('ro.debuggable=1', vals.get('ro_debuggable') == '1'),
+            ('SELinux permissive (got %s)' % vals.get('enforce', ''),
+             vals.get('enforce', '').lower() == 'permissive'),
+            ('ro.crypto.state=encrypted (got %s)' % vals.get('crypto_state', ''),
+             vals.get('crypto_state') == 'encrypted'),
+            ('kernel cmdline enforcing=0', 'enforcing=0' in vals.get('cmdline', '')),
         ]
-        ok = True
+        ok = rc == 0
         for name, passed in checks:
             self.log('    [%s] %s' % ('OK' if passed else '!!', name))
             ok = ok and passed
-        ce_ok = lines[11] == 'true'
+        ce_ok = vals.get('ce_available') == 'true'
         if not ce_ok and wait_ce:
             t0 = time.time()
             while time.time() - t0 < 45:
