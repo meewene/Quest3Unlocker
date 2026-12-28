@@ -50,29 +50,13 @@ def sha256_file(path):
     return h.hexdigest()
 
 
-def main():
-    os.makedirs(OUT, exist_ok=True)
-    manifest = {'boot': {}, 'vbmeta': {}}
-    for build in ('53145330044500520', '53145330037100520'):
-        src = BOOT[build]
-        size = os.path.getsize(src)
-        sha = sha256_file(src)
-        zname = 'boot_%s_p2.img.zlib' % build
-        zpath = os.path.join(OUT, zname)
-        if not (os.path.exists(zpath) and os.path.getsize(zpath) > 0):
-            print('compressing', src, '...', flush=True)
-            comp = zlib.compressobj(9)
-            with open(src, 'rb') as fi, open(zpath + '.part', 'wb') as fo:
-                while True:
-                    c = fi.read(4 << 20)
-                    if not c:
-                        break
-                    fo.write(comp.compress(c))
-                fo.write(comp.flush())
-            os.replace(zpath + '.part', zpath)
-        h = hashlib.sha256()
-        total = 0
-        d = zlib.decompressobj()
+def verify_boot_zlib(zpath, size, sha):
+    if not (os.path.exists(zpath) and os.path.getsize(zpath) > 0):
+        return False
+    h = hashlib.sha256()
+    total = 0
+    d = zlib.decompressobj()
+    try:
         with open(zpath, 'rb') as fi:
             while True:
                 c = fi.read(4 << 20)
@@ -84,7 +68,32 @@ def main():
             dec = d.flush()
             h.update(dec)
             total += len(dec)
-        assert total == size and h.hexdigest() == sha, ('boot zlib mismatch', build, total, h.hexdigest())
+    except zlib.error:
+        return False
+    return total == size and h.hexdigest() == sha
+
+
+def main():
+    os.makedirs(OUT, exist_ok=True)
+    manifest = {'boot': {}, 'vbmeta': {}}
+    for build in ('53145330044500520', '53145330037100520'):
+        src = BOOT[build]
+        size = os.path.getsize(src)
+        sha = sha256_file(src)
+        zname = 'boot_%s_p2.img.zlib' % build
+        zpath = os.path.join(OUT, zname)
+        if not verify_boot_zlib(zpath, size, sha):
+            print('compressing', src, '...', flush=True)
+            comp = zlib.compressobj(9)
+            with open(src, 'rb') as fi, open(zpath + '.part', 'wb') as fo:
+                while True:
+                    c = fi.read(4 << 20)
+                    if not c:
+                        break
+                    fo.write(comp.compress(c))
+                fo.write(comp.flush())
+            os.replace(zpath + '.part', zpath)
+            assert verify_boot_zlib(zpath, size, sha), ('boot zlib mismatch', build)
         manifest['boot'][build] = {'zlib': zname, 'size': size, 'sha256': sha,
                                    'zlib_size': os.path.getsize(zpath)}
         print('boot', build, size, sha[:16], '->', zname, os.path.getsize(zpath))

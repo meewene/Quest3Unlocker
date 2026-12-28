@@ -192,7 +192,9 @@ def main():
                     assert d[k] == r[k], (build, d['block'], k)
         print('cross-check against syspatch_both.json: OK')
 
-    os.makedirs(os.path.dirname(args.out), exist_ok=True)
+    out_dir = os.path.dirname(args.out)
+    if out_dir:
+        os.makedirs(out_dir, exist_ok=True)
     with open(args.out, 'w') as f:
         json.dump(out, f, indent=1)
     print('wrote', args.out, os.path.getsize(args.out), 'bytes')

@@ -17,7 +17,7 @@ def _require(cond, msg):
 
 
 def run_check(log=print):
-    res = os.path.dirname(os.path.abspath(__file__))
+    res = unlock_core.resource_root()
     ok = 0
 
     # 1. binaries / helper assets
@@ -115,14 +115,19 @@ def run_check(log=print):
 
     # 5. keymaster ROP builders offline (using bundled template keyblob)
     rop_unlock.init_tw(tw)
-    import km_uc          # noqa: F401
-    import libqsee_rt     # noqa: F401
-    import rop_compose    # noqa: F401
-    import lq_rop_engine  # noqa: F401
-    import lq_stage0_chain  # noqa: F401
-    import ovr_rop_chains   # noqa: F401
+    import km_uc
+    import libqsee_rt
+    import rop_compose
+    import lq_rop_engine
+    import lq_stage0_chain
+    import ovr_rop_chains
+    import bb_exploit
+    import cross_chain
+    import leak_lib
     from km_exp import cbor_uint, cbor_map, cbor_bstr, make_int_arr_cbor
     from cborraw import arr_items_raw, map_pairs_raw, bstr_payload, cbor_arr_raw, cbor_map_raw
+    _require(bool(bb_exploit.GCM_PARAMS) and callable(cross_chain.burst_chars_single) and callable(leak_lib.full_body),
+             'tw helper module check failed')
     km_uc_bytes = rop_unlock.km_file_va(0x1acbc, 16)
     _require(len(km_uc_bytes) == 16 and km_uc_bytes != b'\x00' * 16, 'km_file_va failed')
 
