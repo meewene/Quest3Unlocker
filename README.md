@@ -55,10 +55,9 @@ The tool refuses any other model or build **before changing anything**. Do not t
 
 ## Important warnings
 
-- **Back up anything you care about first.** Unlocking and patching the boot chain carries a real risk of data loss or an unbootable headset. This is a bootloader-unlock exploit, not an official Meta tool.
+- **First-time unlocking erases all user data and apps.** Stock signed `keymaster` binds Qualcomm hardware-wrapped encryption keys to the bootloader's locked/unlocked Root of Trust, so transitioning from a locked (`green`) to unlocked (`orange`) bootloader makes pre-existing `/data` and `/vision` encryption keys undecryptable. The tool automatically wipes `metadata`, `userdata`, and `vision` in fastboot on a first-time unlock (already-unlocked headsets are not wiped). **Back up anything you care about first.**
 - **Do not unplug the USB cable** while the tool is running, especially during the fastboot flash steps.
 - **Never relock the bootloader** after running this tool.
-- **Do not factory-reset from recovery** on a patched headset.
 - **Never flash `xbl*`, `abl*`, `imagefv*`, `tz*` or `hyp*`** — writing those partitions can hard-brick the headset. Quest3Unlocker never touches them.
 - Only run this on a headset **you own**. Unlocking the bootloader may void warranty and can affect access to Meta services.
 
@@ -109,6 +108,7 @@ Command-line options:
 | `--wait N` | Seconds to wait for an authorized adb device (default 90). |
 | `--serial ID` | Target a specific ADB/fastboot device serial when multiple devices are connected. |
 | `--resume-fastboot` | Resume flashing `vbmeta`/`boot` directly when the headset is already in fastboot mode after an interrupted run. |
+| `--wipe` | With `--resume-fastboot`, wipe `metadata`, `userdata`, and `vision` (required after a first-time locked -> unlocked transition if no saved wipe state is present). |
 | `--build ID` | Explicit build id (`53145330037100520` or `53145330044500520`) for `--resume-fastboot` if no saved state is present. |
 
 Logs are written to `~/.local/share/Quest3Unlocker/logs/unlock-<date>-<time>.log` (or `$XDG_DATA_HOME/Quest3Unlocker/logs/`) on Linux, and `%LOCALAPPDATA%\Quest3Unlocker\logs\unlock-<date>-<time>.log` on Windows.
@@ -121,11 +121,12 @@ Logs are written to `~/.local/share/Quest3Unlocker/logs/unlock-<date>-<time>.log
    - `0x1c -> 0x1d` (bootloader unlock) then `0x1d -> 0x1f` (critical unlock), skipping either step if its bit is already set, or the whole exploit if flags are already `0x1f`;
    - every ROP write is verified against both the ROP readback and an independent EL1 RPMB dump, and is reverted to the original sector bytes if verification fails.
 3. **Android boot fix (/system)** — patches the 4 changed ext4 blocks of the active `system_<slot>` partition in place (patched `/system/bin/init` FBE keyring stub + `build.prop` debug/permissive props). Reads are hashed and verified first; the whole partition SHA-256 is checked before and after.
-4. **Flash patched boot + vbmeta** — reboots to fastboot with the safe `rb_bl` syscall helper (never plain `adb reboot`), checks `unlocked: yes` and `current-slot`, erases `misc` only when its BCB is non-zero, then flashes for the active slot:
-   - `--disable-verity --disable-verification flash vbmeta_<slot>` (stock AVB0 image; fastboot sets flags to 3)
-   - `--disable-verity --disable-verification flash vbmeta_system_<slot>`
+4. **Flash patched boot + vbmeta (and wipe on first unlock)** — reboots to fastboot with the safe `rb_bl` syscall helper (never plain `adb reboot`), checks `unlocked: yes` and `current-slot`, erases `misc` to clear any stale BCB, then flashes for the active slot:
+   - `--disable-verity --disable-verification flash vbmeta_<slot>` (stock AVB0 image; fastboot sets flags to 3, disabling verity/verification for all chained partitions)
+   - `flash vbmeta_system_<slot>` (stock AVB0 image)
    - `flash boot_<slot>` (patched boot image with `enforcing=0` cmdline)
-5. **Verify** — waits for `sys.boot_completed=1`, then checks root, slot, build, `ro.boot.flash.locked=0`, `ro.boot.verifiedbootstate=orange`, `ro.secure=0`, `ro.debuggable=1`, SELinux Permissive, encrypted crypto, `enforcing=0` cmdline, and storage decryption.
+   - on a first-time `locked -> unlocked` transition, erases `metadata`, `userdata`, and `vision` so Android formats them with fresh unlocked KeyMint keys on first boot
+5. **Verify** — waits for `sys.boot_completed=1`, then checks root, slot, build, `ro.boot.flash.locked=0`, `ro.boot.verifiedbootstate=orange`, `ro.secure=0`, `ro.debuggable=1`, SELinux Permissive, encrypted crypto, `/metadata`/`/data`/`/vision` mounts, `enforcing=0` cmdline, and storage decryption.
 6. **Cleanup** — removes the pushed helpers, Tiramisu files, logs and temporary patch files from `/data/local/tmp`.
 
 Re-running the tool is safe: finished steps are detected and skipped. On an already fully patched headset it only verifies state and cleans up.
@@ -133,7 +134,7 @@ Re-running the tool is safe: finished steps are detected and skipped. On an alre
 ## Safety checks built in
 
 - **Build locked**: refuses any device other than `Quest 3` on the two supported 5314 builds before changing anything.
-- **No boot-chain flashing**: only `vbmeta_<slot>`, `vbmeta_system_<slot>`, `boot_<slot>` (and optional `misc` erase) are touched; `xbl*`, `abl*`, `imagefv*`, `tz*`, `hyp*` are never written.
+- **No boot-chain flashing**: only `vbmeta_<slot>`, `vbmeta_system_<slot>`, `boot_<slot>`, and `misc` erase (plus `metadata`, `userdata`, and `vision` erase on a first-time locked -> unlocked transition) are touched; `xbl*`, `abl*`, `imagefv*`, `tz*`, `hyp*` are never written.
 - **No relock**: the tool only sets unlock bits, never clears them.
 - **Verified ROP writes**: stage-0 pivot, keymaster base and leaked pointers are cross-checked; write target must be sector 0 (`OVR0`, length `0xA28`, only header/flag bytes non-zero); only byte 8 may change; a failed check triggers one exact revert.
 - **Verified system patch**: whole-partition SHA-256 must match the known 5314 stock image (or the patch blocks must already be patched); each of the 4 blocks is checked before and read back after writing; the final whole-partition SHA-256 must match the reference patched image.
@@ -147,7 +148,7 @@ Re-running the tool is safe: finished steps are detected and skipped. On an alre
 - **"Headset is connected but USB debugging is not authorized"** — put on the headset and tap **Allow**.
 - **"Tiramisu did not produce root"** — the tool prints the tail of `/data/local/tmp/tira_now.log`. Reboot the headset normally, unlock it, keep USB debugging authorized, and run again.
 - **"does not match the expected 5314 stock image"** — the headset's `/system` is not the supported stock build. Nothing was written; do not force it.
-- **"Android did not finish booting" / "booted into recovery" / fastboot interrupted** — do not wipe data; boot into fastboot (if not already there) and re-run the tool with `--resume-fastboot` (or `--resume-fastboot --build <build>` if no saved state exists) to finish flashing, and check the log file.
+- **"Android did not finish booting" / "booted into recovery" / fastboot interrupted** — boot into fastboot (if not already there) and re-run the tool with `--resume-fastboot` (add `--build <build>` if no saved state exists, and add `--wipe` if resuming a first-time locked -> unlocked transition whose data was not yet wiped), and check the log file.
 
 ## Building from source
 

@@ -318,7 +318,7 @@ class QuestDevice:
     def pending_flash_path(self):
         return os.path.join(self.work_dir, 'pending_flash.json')
 
-    def save_pending_flash(self, slot, build, misc_zero, stage='syspatch_verified'):
+    def save_pending_flash(self, slot, build, stage='syspatch_verified', need_wipe=False):
         path = self.pending_flash_path()
         part = path + '.part'
         with open(part, 'w', encoding='utf-8') as f:
@@ -326,8 +326,8 @@ class QuestDevice:
                 'serial': self.serial,
                 'slot': slot,
                 'build': build,
-                'misc_zero': bool(misc_zero),
                 'stage': stage,
+                'need_wipe': bool(need_wipe),
             }, f)
         os.replace(part, path)
 
@@ -1088,18 +1088,6 @@ class QuestDevice:
         self.log('[+] /system (slot %s) patched and verified: SHA-256 %s... = final.' % (slot, post_hash[:16]))
         return 'patched'
 
-    def misc_is_zero(self):
-        tmp = '/data/local/tmp/q3_misc_%s.bin' % os.urandom(4).hex()
-        code, out = self.root_capture(
-            'set -e\n'
-            'trap \'rm -f %s\' EXIT\n'
-            'dd if=/dev/block/by-name/misc of=%s bs=1024 count=1 2>/dev/null\n'
-            'sz=$(wc -c < %s)\n'
-            '[ "$sz" -eq 1024 ]\n'
-            'sha256sum %s' % (tmp, tmp, tmp, tmp), timeout=30)
-        m = re.search(r'\b([0-9a-f]{64})\b', out.lower())
-        return code == 0 and bool(m) and m.group(1) == hashlib.sha256(b'\x00' * 1024).hexdigest()
-
     def prepare_boot_image(self, build):
         with open(os.path.join(self.res, 'assets', 'images', 'manifest.json')) as f:
             man = json.load(f)
@@ -1206,7 +1194,7 @@ class QuestDevice:
             paths[key] = path
         return paths
 
-    def flash_boot_fix(self, slot, build, misc_zero):
+    def flash_boot_fix(self, slot, build, need_wipe=False):
         if self.fastboot_getvar('is-userspace').lower() == 'yes':
             raise UnlockError('headset is in userspace fastbootd instead of bootloader fastboot; '
                               'reboot to bootloader and retry with --resume-fastboot.')
@@ -1228,10 +1216,7 @@ class QuestDevice:
         if slot_unboot.lower() == 'yes':
             raise UnlockError('fastboot reports slot %s is marked unbootable; refusing to flash.' % slot)
 
-        if not misc_zero:
-            self._fb_checked(self.fb(['erase', 'misc'], timeout=30), 'erase misc')
-        else:
-            self.log('    misc BCB is already zero - skipping misc erase.')
+        self._fb_checked(self.fb(['erase', 'misc'], timeout=30), 'erase misc')
 
         vb_paths = self.verify_vbmeta_images(build)
         boot_img = self.prepare_boot_image(build)
@@ -1240,12 +1225,16 @@ class QuestDevice:
                                   vb_paths['vbmeta']], timeout=60),
                          'flash vbmeta_%s (disable-verity/verification)' % slot,
                          require_substr='Rewriting vbmeta struct at offset: 0')
-        self._fb_checked(self.fb(['--disable-verity', '--disable-verification',
-                                  'flash', 'vbmeta_system_%s' % slot,
+        self._fb_checked(self.fb(['flash', 'vbmeta_system_%s' % slot,
                                   vb_paths['vbmeta_system']], timeout=60),
-                         'flash vbmeta_system_%s (disable-verity/verification)' % slot)
+                         'flash vbmeta_system_%s' % slot)
         self._fb_checked(self.fb(['flash', 'boot_%s' % slot, boot_img], timeout=240),
                          'flash boot_%s' % slot)
+        if need_wipe:
+            self.log('[*] Wiping metadata, userdata, and vision (required for first-time unlock)...')
+            self._fb_checked(self.fb(['erase', 'metadata'], timeout=60), 'erase metadata')
+            self._fb_checked(self.fb(['erase', 'userdata'], timeout=120), 'erase userdata')
+            self._fb_checked(self.fb(['erase', 'vision'], timeout=60), 'erase vision')
         self.log('[*] Flashing complete; rebooting to Android...')
         rc, out, err = self.fb(['reboot'], timeout=30)
         txt = ((out or '') + '\n' + (err or '')).strip()
@@ -1333,7 +1322,9 @@ class QuestDevice:
                     self.log('    [!] headset is in recovery mode (%.0fs); waiting briefly...' % el)
                 elif time.time() - recovery_since > 15:
                     raise UnlockError('headset booted into recovery instead of Android - the boot fix '
-                                      'was not accepted. Do not wipe data; re-run the tool or inspect the log.')
+                                      'was not accepted or encrypted data still uses locked-state KeyMint keys. '
+                                      'If this was a first-time unlock, enter fastboot and re-run with '
+                                      '--resume-fastboot --wipe; otherwise inspect the log.')
             else:
                 recovery_since = None
             if st == 'device':
@@ -1381,6 +1372,7 @@ class QuestDevice:
             ('crypto_type', 'getprop ro.crypto.type'),
             ('ce_available', 'getprop sys.user.0.ce_available'),
             ('cmdline', 'cat /proc/cmdline'),
+            ('mounts', "cut -d' ' -f2 /proc/mounts"),
         )
         script = '; '.join(
             'printf "__Q3_%s__=%%s\\n" "$(%s 2>/dev/null | tr "\\r\\n" "  ")"' % (k, cmd)
@@ -1393,6 +1385,7 @@ class QuestDevice:
                 vals[k[5:]] = v.strip()
         vb_state = vals.get('vb_state', '')
         got_build = vals.get('build', '')
+        mounts = set(vals.get('mounts', '').split())
         build_ok = (got_build == build) if build is not None else (got_build in ACCEPTED_BUILDS)
         build_label = (('build = %s (got %s)' % (build, got_build))
                        if build is not None else ('build supported (%s)' % got_build))
@@ -1411,6 +1404,8 @@ class QuestDevice:
              vals.get('enforce', '').lower() == 'permissive'),
             ('ro.crypto.state=encrypted (got %s)' % vals.get('crypto_state', ''),
              vals.get('crypto_state') == 'encrypted'),
+            ('/metadata, /data, and /vision mounted',
+             {'/metadata', '/data', '/vision'}.issubset(mounts)),
             ('kernel cmdline enforcing=0', 'enforcing=0' in vals.get('cmdline', '')),
         ]
         ok = rc == 0

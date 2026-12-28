@@ -76,8 +76,12 @@ def confirm_or_exit(args, log):
     print('  2. unlock the bootloader + critical unlock (RPMB OVR0 0x1c -> 0x1f via keymaster64 ROP)')
     print('  3. patch 4 blocks of the active /system partition (root + FBE boot fix)')
     print('  4. flash patched boot + vbmeta with verity/verification disabled for the active slot')
-    print('  5. reboot and verify the rooted, unlocked state')
+    print('  5. on a first-time unlock (currently locked bootloader), wipe metadata, userdata,')
+    print('     and vision (factory reset) so Android can create fresh unlocked encryption keys')
+    print('  6. reboot and verify the rooted, unlocked state')
     print()
+    print('WARNING: First-time unlocking ERASES ALL USER DATA AND APPS on the headset')
+    print('         (already-unlocked headsets are not wiped). Back up anything important first.')
     print('Only for Meta Quest 3 on build 53145330037100520 or 53145330044500520.')
     print('Keep the headset connected over USB and do not unplug it until the tool finishes.')
     print()
@@ -88,7 +92,9 @@ def confirm_or_exit(args, log):
     return ans.upper() == 'YES'
 
 
-def run_fastboot_resume(dev, log, args, saved=None):
+def run_fastboot_resume(dev, log, args, saved=None, state=None):
+    if state is None:
+        state = {}
     serial = dev.wait_for_fastboot_device(timeout=args.wait)
     log('[*] Resuming in fastboot mode on device: %s' % serial)
     if dev.fastboot_getvar('is-userspace').lower() == 'yes':
@@ -113,18 +119,26 @@ def run_fastboot_resume(dev, log, args, saved=None):
             raise UnlockError('--build %s conflicts with saved pending flash build %s for slot %s; '
                               'refusing to flash mismatched images.' % (args.build, saved['build'], cur_slot))
         build = args.build
-        misc_zero = bool(saved.get('misc_zero')) if (saved_matches and saved.get('build') == build) else False
     elif saved_matches:
         build = saved['build']
-        misc_zero = bool(saved.get('misc_zero'))
     else:
         raise UnlockError('Headset is in fastboot (slot %s), but no matching pending flash record was found. '
                           'Re-run with --resume-fastboot --build <build> (%s).'
                           % (cur_slot, ' or '.join(unlock_core.ACCEPTED_BUILDS)))
-    log('[*] Fastboot resume target: slot %s, build %s' % (cur_slot, build))
+    if args.wipe:
+        need_wipe = True
+    elif saved_matches:
+        need_wipe = bool(saved.get('need_wipe', False))
+    else:
+        need_wipe = False
+    state['need_wipe'] = need_wipe
+    log('[*] Fastboot resume target: slot %s, build %s, wipe=%s' % (cur_slot, build, need_wipe))
+    if not need_wipe and (not saved_matches or 'need_wipe' not in saved):
+        log('[*] Note: not wiping user data (pass --wipe if resuming a first-time locked -> unlocked transition).')
     dev.verify_vbmeta_images(build)
     dev.prepare_boot_image(build)
-    dev.flash_boot_fix(cur_slot, build, misc_zero)
+    dev.flash_boot_fix(cur_slot, build, need_wipe=need_wipe)
+    state['flash_done'] = True
     log('[*] Waiting for Android to boot (first boot can take 1-3 minutes)...')
     dev.wait_for_android_boot(timeout=300)
     log('[*] Verifying final state...')
@@ -144,7 +158,7 @@ def run_unlock(dev, log, args, state=None):
     saved = dev.load_pending_flash()
     if args.resume_fastboot:
         state['syspatch_done'] = True
-        return run_fastboot_resume(dev, log, args, saved=saved)
+        return run_fastboot_resume(dev, log, args, saved=saved, state=state)
     if (saved and (not dev.serial or dev.serial == saved.get('serial'))
             and not any(s == saved.get('serial') for s, _ in dev.list_adb())):
         fb_devs, fb_no_perm = dev._list_fastboot_status()
@@ -156,7 +170,7 @@ def run_unlock(dev, log, args, state=None):
             dev.serial = saved['serial']
             state['syspatch_done'] = True
             log('[*] Detected headset in fastboot from an interrupted run; resuming flash...')
-            return run_fastboot_resume(dev, log, args, saved=saved)
+            return run_fastboot_resume(dev, log, args, saved=saved, state=state)
         if fb_no_perm:
             raise UnlockError(
                 'Detected a fastboot device from an interrupted run, but Linux USB permissions deny access. '
@@ -194,7 +208,11 @@ def run_unlock(dev, log, args, state=None):
         raise UnlockError('The headset is not fully booted into Android yet (sys.boot_completed=%r). '
                           'Unlock it, wait for the home screen, then re-run.' % booted)
     slot = slot_suffix[1:]
+    need_wipe = (locked != '0' or vb_color != 'orange')
+    state['need_wipe'] = need_wipe
     log('[*] Target: Quest 3 slot %s, build %s' % (slot, build))
+    if need_wipe:
+        log('[*] First-time locked -> unlocked transition detected: metadata, userdata, and vision will be wiped in fastboot.')
 
     dev.ensure_root(build=build)
 
@@ -207,11 +225,9 @@ def run_unlock(dev, log, args, state=None):
         raise UnlockError('Unexpected RPMB OVR0 flags %#x - refusing to modify this headset.' % flags)
 
     log('')
-    log('[*] Running read-only preflight checks (OTA/slot, system, misc, boot/vbmeta images)...')
+    log('[*] Running read-only preflight checks (OTA/slot, system, boot/vbmeta images)...')
     dev.check_ota_and_slots(slot)
     sp_plan = dev.preflight_syspatch(slot, build)
-    misc_zero = dev.misc_is_zero()
-    log('    misc BCB zero: %s' % misc_zero)
     already_patched = (flags == 0x1f and sp_plan['status'] == 'already'
                        and dev.boot_fix_already_applied(slot, build, 'already'))
     state['already_patched'] = already_patched
@@ -251,7 +267,7 @@ def run_unlock(dev, log, args, state=None):
 
     log('')
     if not already_patched and sp_plan['status'] != 'already':
-        dev.save_pending_flash(slot, build, misc_zero, stage='syspatch_in_progress')
+        dev.save_pending_flash(slot, build, stage='syspatch_in_progress', need_wipe=need_wipe)
     log('[*] Applying /system boot fix (4-block patch)...')
     try:
         dev.apply_syspatch(slot, build, preflight=sp_plan)
@@ -260,7 +276,7 @@ def run_unlock(dev, log, args, state=None):
             dev.clear_pending_flash()
         raise
     if not already_patched:
-        dev.save_pending_flash(slot, build, misc_zero, stage='syspatch_verified')
+        dev.save_pending_flash(slot, build, stage='syspatch_verified', need_wipe=need_wipe)
         state['syspatch_done'] = True
 
     log('')
@@ -276,7 +292,8 @@ def run_unlock(dev, log, args, state=None):
         return slot
 
     dev.reboot_to_bootloader()
-    dev.flash_boot_fix(slot, build, misc_zero)
+    dev.flash_boot_fix(slot, build, need_wipe=need_wipe)
+    state['flash_done'] = True
     log('[*] Waiting for Android to boot (first boot can take 1-3 minutes)...')
     dev.wait_for_android_boot(timeout=300)
     log('[*] Verifying final state...')
@@ -306,6 +323,8 @@ def main(argv=None):
                     help='target a specific adb/fastboot device serial')
     ap.add_argument('--resume-fastboot', action='store_true',
                     help='resume flashing boot/vbmeta directly from fastboot mode')
+    ap.add_argument('--wipe', action='store_true',
+                    help='with --resume-fastboot, wipe metadata, userdata, and vision (required after first-time unlock)')
     ap.add_argument('--build', choices=unlock_core.ACCEPTED_BUILDS, default=None,
                     help='explicit build id when resuming in fastboot without saved state')
     args = ap.parse_args(argv)
@@ -371,9 +390,19 @@ def main(argv=None):
     def log_recovery_warning():
         if state.get('completed') or state.get('already_patched'):
             return
-        if state.get('syspatch_done'):
+        if state.get('flash_done'):
+            log('[!] IMPORTANT: boot/vbmeta flashing finished, but Android boot or final verification did not complete.')
+            if state.get('need_wipe'):
+                log('    Keep or enter fastboot mode and re-run with --resume-fastboot --wipe, or inspect the log.')
+            else:
+                log('    Inspect the log. If this headset was just unlocked for the first time without wiping,')
+                log('    enter fastboot mode and re-run with --resume-fastboot --wipe.')
+        elif state.get('syspatch_done'):
             log('[!] IMPORTANT: /system has already been patched while boot/vbmeta flashing did not finish.')
-            log('    Do NOT wipe data. Keep or enter fastboot mode and re-run with --resume-fastboot.')
+            if state.get('need_wipe'):
+                log('    Keep or enter fastboot mode and re-run with --resume-fastboot (will finish flashing and wipe data).')
+            else:
+                log('    Keep or enter fastboot mode and re-run with --resume-fastboot.')
         elif state.get('rpmb_unlocked') or state.get('rpmb_touching'):
             log('[!] IMPORTANT: Bootloader unlock bits may already be written to RPMB while /system & boot are not done.')
             log('    Do NOT reboot the headset - keep it awake on USB and re-run immediately (temporary root preserved).')
