@@ -24,10 +24,6 @@ except ImportError:
 
 PORT = 39527
 QUEST_USB_VIDS = ('2833', '18d1')
-QUEST_USB_KNOWN_PIDS = {
-    '2833': {'0186'},
-    '18d1': {'d00d'},
-}
 PLATFORM_TOOLS_URL = 'https://dl.google.com/android/repository/platform-tools-latest-linux.zip'
 ANDROID_TOOLS_VER = '35.0.2'
 ANDROID_TOOLS_SRC_URL = (
@@ -861,13 +857,7 @@ def check_udev_rules(
                     cur_block_end_label = mne.group(2) if cur_block_vid else None
                     continue
                 if cur_block_vid:
-                    mp = pid_re.search(line)
-                    block_matches = (
-                        (not mp and ('ENV{adb_user}="yes"' in line or goto_adb_re.search(line)))
-                        or (mp and mp.group(1).lower() in QUEST_USB_KNOWN_PIDS.get(cur_block_vid, set())
-                            and ('ENV{adb_user}="yes"' in line or goto_adb_re.search(line)))
-                    )
-                    if block_matches:
+                    if not pid_re.search(line) and ('ENV{adb_user}="yes"' in line or goto_adb_re.search(line)):
                         matched_files.add(fpath)
                         if adb_user_grants:
                             covered.add(cur_block_vid)
@@ -876,14 +866,13 @@ def check_udev_rules(
                             if adb_user_uaccess_inactive:
                                 uaccess_only_vids.add(cur_block_vid)
                     continue
+                if pid_re.search(line):
+                    continue
                 m = vid_re.search(line)
                 if not m:
                     continue
                 vid = m.group(1).lower()
                 if vid not in want:
-                    continue
-                mp = pid_re.search(line)
-                if mp and mp.group(1).lower() not in QUEST_USB_KNOWN_PIDS.get(vid, set()):
                     continue
                 matched_files.add(fpath)
                 if goto_adb_re.search(line) or 'ENV{adb_user}="yes"' in line:
