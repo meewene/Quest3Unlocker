@@ -124,7 +124,7 @@ Logs are written to `~/.local/share/Quest3Unlocker/logs/unlock-<date>-<time>.log
 4. **Flash patched boot + vbmeta (and wipe on first unlock)** — reboots to fastboot with the safe `rb_bl` syscall helper (never plain `adb reboot`), checks `unlocked: yes` and `current-slot`, erases `misc` to clear any stale BCB, then flashes for the active slot:
    - `--disable-verity --disable-verification flash vbmeta_<slot>` (stock AVB0 image; fastboot sets flags to 3, disabling verity/verification for all chained partitions)
    - `flash vbmeta_system_<slot>` (stock AVB0 image)
-   - `flash boot_<slot>` (patched boot image with `enforcing=0` cmdline)
+   - `flash boot_<slot>` (patched boot image with `enforcing=0` cmdline and permissive recovery `init` for working recovery `adbd`)
    - on a first-time `locked -> unlocked` transition, erases `metadata`, `userdata`, and `vision` so Android formats them with fresh unlocked KeyMint keys on first boot
 5. **Verify** — waits for `sys.boot_completed=1`, then checks root, slot, build, `ro.boot.flash.locked=0`, `ro.boot.verifiedbootstate=orange`, `ro.secure=0`, `ro.debuggable=1`, SELinux Permissive, encrypted crypto, `/metadata`/`/data`/`/vision` mounts, `enforcing=0` cmdline, and storage decryption.
 6. **Cleanup** — removes the pushed helpers, Tiramisu files, logs and temporary patch files from `/data/local/tmp`.
@@ -217,8 +217,8 @@ The release executable is built to `dist\Quest3Unlocker.exe` (ignored by git; at
 | Asset | Size | SHA-256 |
 | --- | --- | --- |
 | `Quest3Unlocker.exe` (v1.0.0) | 128,996,081 | `4684805574cfaf342660cef89f837d27f28eca9bf76a23abfef2ebe5e1894532` |
-| Patched boot, `53145330044500520` (`boot_53145330044500520_p2.img`) | 100,663,296 | `c4ce9aa9b09aa08ac671c66f91f002321a3ecf0cd1c3d3f6300477c32c21036f` |
-| Patched boot, `53145330037100520` (`boot_53145330037100520_p2.img`) | 100,663,296 | `a245450f12e5df4df88c89371bfd9f969e7d30a89c54a5917aa6892bc9709752` |
+| Patched boot, `53145330044500520` (`boot_53145330044500520_p2.img`) | 100,663,296 | `e491286fbbb0f75bbdc364d45a98ed30507f3db67c467e79ae674448f6715cb3` |
+| Patched boot, `53145330037100520` (`boot_53145330037100520_p2.img`) | 100,663,296 | `70e5658327dfe65153e13fe99338d73fc1c582f27e4acfbf988b65b60b126538` |
 | Stock vbmeta (`53145330044500520`) | 65,536 | `7abdb4dc6b79600f...` (flags 0, flashed with disable flags -> 3) |
 | Stock vbmeta_system (`53145330044500520`) | 65,536 | `da485dea6c851afb...` |
 | Stock vbmeta (`53145330037100520`) | 65,536 | `cf651c7f6efc155b...` |

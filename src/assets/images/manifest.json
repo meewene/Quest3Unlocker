@@ -3,14 +3,14 @@
   "53145330044500520": {
    "zlib": "boot_53145330044500520_p2.img.zlib",
    "size": 100663296,
-   "sha256": "c4ce9aa9b09aa08ac671c66f91f002321a3ecf0cd1c3d3f6300477c32c21036f",
-   "zlib_size": 35171622
+   "sha256": "e491286fbbb0f75bbdc364d45a98ed30507f3db67c467e79ae674448f6715cb3",
+   "zlib_size": 35203220
   },
   "53145330037100520": {
    "zlib": "boot_53145330037100520_p2.img.zlib",
    "size": 100663296,
-   "sha256": "a245450f12e5df4df88c89371bfd9f969e7d30a89c54a5917aa6892bc9709752",
-   "zlib_size": 35174458
+   "sha256": "70e5658327dfe65153e13fe99338d73fc1c582f27e4acfbf988b65b60b126538",
+   "zlib_size": 35205536
   }
  },
  "vbmeta": {
