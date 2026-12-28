@@ -270,6 +270,7 @@ def main(argv=None):
     log('Log file: %s' % log.path)
     log('')
     rc = 0
+    dev = None
     try:
         if not confirm_or_exit(args, log):
             log('[*] Cancelled (nothing was changed).')
@@ -301,6 +302,12 @@ def main(argv=None):
         log('    Full log: %s' % log.path)
         rc = 3
     finally:
+        if rc != 0 and dev is not None and dev.root_mode and dev.serial:
+            try:
+                if any(s == dev.serial and st == 'device' for s, st in dev.list_adb()):
+                    dev.cleanup()
+            except Exception:
+                pass
         log.close()
     pause_if_needed(args)
     return rc

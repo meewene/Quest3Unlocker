@@ -104,8 +104,9 @@ class QuestDevice:
         self.adb_exe = os.path.join(self.bin_dir, 'adb.exe')
         self.fastboot_exe = os.path.join(self.bin_dir, 'fastboot.exe')
         self.serial = None
-        self.root_mode = None      # 'shell' | 'su'
+        self.root_mode = None
         self.su_path = 'su'
+        self._cc_port = PORT
         self.work_dir = os.path.join(app_data_dir(), 'work')
         os.makedirs(self.work_dir, exist_ok=True)
 
@@ -286,11 +287,6 @@ class QuestDevice:
         return self._run_adb(['shell', self.su_path], timeout=timeout, stdin_bytes=payload)
 
     def root_capture(self, cmd, timeout=90):
-        """Run a snippet as root; return (exit_code, stdout_text).
-
-        Result files carry a per-call nonce so a failed root shell can never be
-        mistaken for output from an earlier command.
-        """
         nonce = os.urandom(6).hex()
         out_remote = '/data/local/tmp/q3_out_%s.txt' % nonce
         rc_remote = '/data/local/tmp/q3_rc_%s.txt' % nonce
@@ -299,21 +295,31 @@ class QuestDevice:
                   'chmod 666 %s %s 2>/dev/null\n'
                   % (out_remote, rc_remote, out_remote, rc_remote))
         s_rc, s_out, s_err = self.run_root_script(script, timeout=timeout)
+        if s_rc == -999:
+            self._run_adb(['shell', 'rm -f %s %s' % (out_remote, rc_remote)], timeout=10)
+            raise UnlockError('root command timed out after %.0fs (err=%r)' % (timeout, s_err[-300:]))
         rc2, out, err = self._run_adb(
-            ['shell', 'cat %s 2>/dev/null; echo; echo __Q3_RC__; cat %s 2>/dev/null; '
-                       'rm -f %s %s' % (out_remote, rc_remote, out_remote, rc_remote)],
+            ['shell', 'if [ -f %s ]; then cat %s 2>/dev/null; echo; echo __Q3_RC__; cat %s 2>/dev/null; '
+                       'else echo __Q3_MISSING__; fi; rm -f %s %s'
+                       % (rc_remote, out_remote, rc_remote, out_remote, rc_remote)],
             timeout=30)
         out = out.replace('\r\n', '\n').replace('\r', '\n')
+        if '__Q3_MISSING__' in out:
+            raise UnlockError('root command failed to run (adb rc=%s out=%r err=%r)'
+                              % (s_rc, s_out[-300:], s_err[-300:]))
         body, sep, tail = out.rpartition('__Q3_RC__')
         if not sep:
             raise UnlockError('root command produced no result (adb rc=%s out=%r err=%r)'
-                              % (s_rc, out[-400:], s_err[-400:]))
-        code = -1
+                              % (s_rc, out[-400:], (err or s_err)[-400:]))
+        code = None
         for line in reversed(tail.splitlines()):
             line = line.strip()
             if line and line.lstrip('-').isdigit():
                 code = int(line)
                 break
+        if code is None:
+            raise UnlockError('root command returned no exit status (adb rc=%s out=%r err=%r)'
+                              % (s_rc, s_out[-300:], s_err[-300:]))
         return code, body.strip('\n')
 
     def push_device_tools(self):
@@ -346,10 +352,12 @@ class QuestDevice:
             return
         self.log('[*] No root yet - deploying Tiramisu temporary root (takes ~30-90s)...')
         self.push_tiramisu_bundle()
+        self.shell_text('pkill -x tiramisu_exp 2>/dev/null || true', timeout=10)
         self.shell_text('setsid /data/local/tmp/tiramisu_exp > /data/local/tmp/tira_now.log 2>&1 < /dev/null &', timeout=15)
         self.log('    Tiramisu launched; waiting for root...')
         t0 = time.time()
         last_note = 0.0
+        dead_since = None
         while time.time() - t0 < timeout:
             time.sleep(3)
             if self.detect_root():
@@ -359,6 +367,15 @@ class QuestDevice:
                 self.push_device_tools()
                 return
             now = time.time() - t0
+            if now >= 10:
+                prc, pout = self.shell_text('pidof tiramisu_exp tiramisu-root 2>/dev/null', timeout=8)
+                if prc != 0 and not pout.strip():
+                    if dead_since is None:
+                        dead_since = time.time()
+                    elif time.time() - dead_since >= 12:
+                        break
+                else:
+                    dead_since = None
             if now - last_note >= 15:
                 last_note = now
                 self.log('    still waiting for root... (%.0fs)' % now)
@@ -407,7 +424,11 @@ class QuestDevice:
         return flags
 
     def start_cc_passthrough(self, port=PORT, timeout=60):
-        self._run_adb(['forward', 'tcp:%d' % port, 'tcp:%d' % port], timeout=15)
+        self._cc_port = port
+        f_rc, f_out, f_err = self._run_adb(['forward', 'tcp:%d' % port, 'tcp:%d' % port], timeout=15)
+        if f_rc != 0:
+            raise UnlockError('adb forward tcp:%d failed (rc=%s): %s'
+                              % (port, f_rc, (f_out + f_err).strip()[-300:]))
         script = ('chmod 755 /data/local/tmp/cc_passthrough\n'
                   'pkill -x cc_passthrough\n'
                   'sleep 0.5\n'
@@ -429,7 +450,13 @@ class QuestDevice:
                 if tcp is not None:
                     tcp.close()
                 time.sleep(1.0)
-        code, logtxt = self.root_capture('cat /data/local/tmp/cc_pt_stdout.log 2>/dev/null | tail -20')
+        try:
+            _, logtxt = self.root_capture(
+                'tail -20 /data/local/tmp/cc_pt_stdout.log /data/local/tmp/cc_pt.log 2>/dev/null || true',
+                timeout=15)
+        except Exception:
+            logtxt = ''
+        self.stop_cc_passthrough()
         raise UnlockError('cc_passthrough bridge did not come up (%s). Helper log: %r'
                           % (last, logtxt[-400:]))
 
@@ -439,7 +466,7 @@ class QuestDevice:
         except Exception:
             pass
         try:
-            self._run_adb(['forward', '--remove', 'tcp:%d' % PORT], timeout=10)
+            self._run_adb(['forward', '--remove', 'tcp:%d' % self._cc_port], timeout=10)
         except Exception:
             pass
 
@@ -766,10 +793,13 @@ class QuestDevice:
 
     def reboot_to_bootloader(self, timeout=90):
         self.log('[*] Rebooting to bootloader via rb_bl (safe SYS_reboot path)...')
-        self.run_root_script('/data/local/tmp/rb_bl bootloader', timeout=15)
+        rb_rc, rb_out, rb_err = self.run_root_script('/data/local/tmp/rb_bl bootloader', timeout=15)
         if not self.wait_fastboot(timeout):
-            raise UnlockError('headset did not enter fastboot mode within %ds (on Windows, verify the '
-                              'fastboot USB driver is installed, then re-run with --resume-fastboot)' % timeout)
+            rb_msg = (rb_out + ' ' + rb_err).strip()[-200:]
+            extra = (' (rb_bl rc=%s out=%r)' % (rb_rc, rb_msg)) if rb_msg else ''
+            raise UnlockError('headset did not enter fastboot mode within %ds%s (on Windows, verify the '
+                              'fastboot USB driver is installed, then re-run with --resume-fastboot)'
+                              % (timeout, extra))
         self.log('[+] Headset is in fastboot mode (serial %s).' % self.serial)
 
     def _fb_checked(self, res, label, require_okay=True):
@@ -1038,9 +1068,11 @@ class QuestDevice:
             'pkill -x cc_passthrough 2>/dev/null\n'
             'rm -f /data/local/tmp/tiramisu_exp /data/local/tmp/tira_now.log '
             '/data/local/tmp/tiramisu_once.log /data/local/tmp/cc_pt_stdout.log '
+            '/data/local/tmp/cc_pt.log /data/local/tmp/cc_pt_state.json '
             '/data/local/tmp/cc_passthrough /data/local/tmp/rb_bl /data/local/tmp/rpmb_dump '
             '/data/local/tmp/rpmb_dump.bin /data/local/tmp/q3_syspatch_blocks.bin '
-            '/data/local/tmp/su /data/local/tmp/q3_out*.txt /data/local/tmp/q3_rc*.txt\n'
+            '/data/local/tmp/su /data/local/tmp/q3_out*.txt /data/local/tmp/q3_rc*.txt '
+            '/data/local/tmp/q3_blk_*.bin /data/local/tmp/q3_misc_*.bin\n'
             'rm -rf /data/local/tmp/.tiramisu /data/local/tmp/.tiramisu*\n'
             'sync\n')
         try:
