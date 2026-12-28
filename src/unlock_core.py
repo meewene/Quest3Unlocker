@@ -576,28 +576,78 @@ class QuestDevice:
         return dm
 
     def check_ota_and_slots(self, slot):
-        dm = self._dm_table()
-        cows = sorted(i['name'] for i in dm.values()
-                      if 'cow' in i['name'].lower() or 'snapshot' in i['name'].lower())
-        if cows:
-            raise UnlockError('Virtual A/B OTA snapshot is active (%s). Wait for the update merge to finish '
-                              'and reboot before running.' % ', '.join(cows))
         code, out = self.root_capture(
+            'sc=$(command -v snapshotctl 2>/dev/null || true)\n'
+            'if [ -n "$sc" ]; then\n'
+            '  echo "Q3_SNAP_START"\n'
+            '  "$sc" dump 2>&1 || true\n'
+            '  echo "Q3_SNAP_END"\n'
+            'fi\n'
+            'dc=$(command -v dmctl 2>/dev/null || true)\n'
+            'if [ -n "$dc" ]; then\n'
+            '  echo "Q3_DM_START"\n'
+            '  "$dc" table system_%s 2>&1 || true\n'
+            '  echo "Q3_DM_END"\n'
+            'fi\n'
+            'ue=$(command -v update_engine_client 2>/dev/null || true)\n'
+            'if [ -n "$ue" ]; then\n'
+            '  echo "Q3_UE_START"\n'
+            '  "$ue" --status 2>&1 || true\n'
+            '  echo "Q3_UE_END"\n'
+            'fi\n'
             'bc=$(command -v bootctl 2>/dev/null || true)\n'
-            'if [ -z "$bc" ]; then echo "Q3_BOOTCTL=none"; exit 0; fi\n'
-            'cur=$("$bc" get-current-slot 2>/dev/null || true)\n'
-            'act=$("$bc" get-active-boot-slot 2>/dev/null || true)\n'
-            'echo "Q3_CUR=$cur"\n'
-            'echo "Q3_ACT=$act"\n'
-            'if [ "$cur" = "0" ] || [ "$cur" = "1" ]; then\n'
-            '  "$bc" is-slot-marked-successful "$cur" >/dev/null 2>&1\n'
-            '  echo "Q3_SUCC=$?"\n'
-            'fi', timeout=20)
+            'if [ -n "$bc" ]; then\n'
+            '  cur=$("$bc" get-current-slot 2>/dev/null || true)\n'
+            '  act=$("$bc" get-active-boot-slot 2>/dev/null || true)\n'
+            '  echo "Q3_CUR=$cur"\n'
+            '  echo "Q3_ACT=$act"\n'
+            '  if [ "$cur" = "0" ] || [ "$cur" = "1" ]; then\n'
+            '    "$bc" is-slot-marked-successful "$cur" >/dev/null 2>&1\n'
+            '    echo "Q3_SUCC=$?"\n'
+            '  fi\n'
+            'fi' % slot, timeout=25)
         if code != 0:
             return
+
+        def section(tag):
+            m = re.search(r'(?ms)^Q3_%s_START\n(.*?)^Q3_%s_END$' % (tag, tag), out)
+            return m.group(1) if m else ''
+
+        snap = section('SNAP')
+        if snap:
+            m_state = re.search(r'(?im)^Update state:\s*(.+?)\s*$', snap)
+            if m_state and m_state.group(1).lower() != 'none':
+                raise UnlockError(
+                    'Virtual A/B OTA snapshot is active (Update state: %s). '
+                    'Wait for update verification/merge to finish and reboot before running.'
+                    % m_state.group(1))
+            m_slot = re.search(r'(?im)^Current slot:\s*(_?[ab])\s*$', snap)
+            if m_slot and m_slot.group(1).lstrip('_') != slot:
+                raise UnlockError(
+                    'snapshotctl current slot (%s) disagrees with ro.boot.slot_suffix (_%s). '
+                    'Refusing to continue.' % (m_slot.group(1), slot))
+
+        dm_tbl = section('DM')
+        if dm_tbl:
+            targets = re.findall(r'(?m)^\s*\d+-\d+:\s*([A-Za-z0-9_-]+)', dm_tbl)
+            non_linear = sorted({t for t in targets if t != 'linear'})
+            if non_linear:
+                raise UnlockError(
+                    'system_%s uses non-linear device-mapper target(s) (%s). '
+                    'Wait for any Virtual A/B OTA snapshot merge to finish and reboot before running.'
+                    % (slot, ', '.join(non_linear)))
+
+        ue_out = section('UE')
+        if ue_out:
+            m_op = re.search(r'(?m)^CURRENT_OP=(\S+)', ue_out)
+            if m_op and m_op.group(1) != 'UPDATE_STATUS_IDLE':
+                raise UnlockError(
+                    'update_engine reports an active or pending OTA state (%s). '
+                    'Wait for it to finish or reboot before running.' % m_op.group(1))
+
         vals = {}
         for line in out.splitlines():
-            if '=' in line:
+            if line.startswith('Q3_') and '=' in line:
                 k, v = line.split('=', 1)
                 vals[k.strip()] = v.strip()
         slot_idx = '0' if slot == 'a' else '1'
@@ -626,16 +676,34 @@ class QuestDevice:
             i = dm[d]
             return i['size'] == image_size and not any(is_dm(s) for s in i['slaves'])
 
+        def dm_descendants(root):
+            stack = list(dm[root]['slaves'])
+            seen = set()
+            out = []
+            while stack:
+                s = stack.pop(0)
+                if s in seen:
+                    continue
+                seen.add(s)
+                if s in dm:
+                    out.append(s)
+                    stack.extend(dm[s]['slaves'])
+            return out
+
         want = 'system_%s' % slot
-        cows = sorted(i['name'] for i in dm.values()
-                      if i['name'].startswith(want)
-                      and ('cow' in i['name'].lower() or 'snapshot' in i['name'].lower()))
-        if cows:
-            raise UnlockError('Virtual A/B OTA snapshot is active on %s (%s). Wait for the update merge to finish '
-                              'and reboot before running.' % (want, ', '.join(cows)))
         exact = [d for d, i in dm.items() if i['name'] == want]
         cands = exact + [d for d, i in dm.items()
-                         if i['name'].startswith(want) and d not in exact]
+                         if i['name'].startswith(want) and d not in exact
+                         and 'cow' not in i['name'].lower()
+                         and 'snapshot' not in i['name'].lower()
+                         and not i['name'].lower().endswith('-base')]
+        for d in cands:
+            for s in dm_descendants(d):
+                sname = dm[s]['name'].lower()
+                if 'cow' in sname or 'snapshot' in sname:
+                    raise UnlockError('Virtual A/B OTA snapshot slave %s is active under %s. '
+                                      'Wait for the update merge to finish and reboot before running.'
+                                      % (dm[s]['name'], want))
         pick = None
         for d in cands:
             if is_linear_candidate(d):
@@ -643,23 +711,10 @@ class QuestDevice:
                 break
         if pick is None:
             for d in cands:
-                stack = list(dm[d]['slaves'])
-                seen = set()
-                while stack and pick is None:
-                    s = stack.pop(0)
-                    if s in seen:
-                        continue
-                    seen.add(s)
-                    if s in dm:
-                        sname = dm[s]['name'].lower()
-                        if 'cow' in sname or 'snapshot' in sname:
-                            raise UnlockError('Virtual A/B OTA snapshot slave %s is active under %s. '
-                                              'Wait for the update merge to finish and reboot before running.'
-                                              % (dm[s]['name'], want))
-                        if is_linear_candidate(s):
-                            pick = s
-                            break
-                        stack.extend(dm[s]['slaves'])
+                for s in dm_descendants(d):
+                    if is_linear_candidate(s):
+                        pick = s
+                        break
                 if pick:
                     break
         if pick is None:
