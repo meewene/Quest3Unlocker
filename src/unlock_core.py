@@ -133,7 +133,11 @@ class QuestDevice:
             parts = line.split(None, 1)
             if len(parts) >= 2:
                 rest = parts[1].strip()
-                state = 'no permissions' if rest.lower().startswith('no permissions') else rest.split()[0]
+                rest_low = rest.lower()
+                if 'no permissions' in rest_low or 'insufficient permissions' in rest_low:
+                    state = 'no permissions'
+                else:
+                    state = rest.split()[0]
                 entries.append((parts[0], state))
         return entries
 
@@ -167,7 +171,7 @@ class QuestDevice:
             if self.serial:
                 ready = [s for s, st in entries if s == self.serial and st == 'device']
                 unauth = [s for s, st in entries if s == self.serial and st == 'unauthorized']
-                no_perm = [s for s, st in entries if s == self.serial and st == 'no permissions']
+                no_perm = [s for s, st in entries if s in (self.serial, '????????????') and st == 'no permissions']
             else:
                 ready = [s for s, st in entries if st == 'device']
                 unauth = [s for s, st in entries if st == 'unauthorized']
@@ -221,17 +225,37 @@ class QuestDevice:
         rc, out, err = run_process([self.fastboot_exe, 'devices'], timeout=15)
         entries = []
         no_perm = False
-        for line in (out + '\n' + err).splitlines():
+        for line in err.splitlines():
+            s = line.strip()
+            low = s.lower()
+            if 'no permissions' in low or 'insufficient permissions' in low or s.startswith('????????????'):
+                no_perm = True
+        for line in out.splitlines():
             s = line.strip()
             if not s:
                 continue
             low = s.lower()
-            if 'no permissions' in low or s.startswith('????????????'):
+            if 'no permissions' in low or 'insufficient permissions' in low or s.startswith('????????????'):
                 no_perm = True
                 continue
-            parts = s.split()
-            if len(parts) >= 2 and parts[1] == 'fastboot':
-                entries.append((parts[0], parts[1]))
+            has_tab = '\t' in s
+            if has_tab:
+                serial, desc = s.split('\t', 1)
+                serial = serial.strip()
+                desc = desc.strip()
+            else:
+                parts = s.split(None, 1)
+                if len(parts) < 2:
+                    continue
+                serial, desc = parts[0], parts[1].strip()
+            if not serial or any(c.isspace() for c in serial) or serial.endswith(':'):
+                continue
+            desc_low = desc.lower()
+            if has_tab:
+                if desc and 'error:' not in desc_low and 'failed' not in desc_low and 'usage:' not in desc_low:
+                    entries.append((serial, desc))
+            elif 'fastboot' in desc_low or 'bootloader' in desc_low:
+                entries.append((serial, desc))
         return entries, no_perm
 
     def list_fastboot(self):
@@ -283,7 +307,7 @@ class QuestDevice:
     def fastboot_getvar(self, name, timeout=20):
         rc, out, err = self.fb(['getvar', name], timeout=timeout)
         txt = out + '\n' + err
-        m = re.search(r'(?m)^%s:\s*(.+?)\s*$' % re.escape(name), txt)
+        m = re.search(r'(?m)^%s:[ \t]*([^\r\n]+?)[ \t]*$' % re.escape(name), txt)
         return m.group(1).strip() if m else ''
 
     def pending_flash_path(self):
