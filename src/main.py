@@ -121,7 +121,8 @@ def run_unlock(dev, log, args):
         raise UnlockError('Unexpected RPMB OVR0 flags %#x - refusing to modify this headset.' % flags)
 
     log('')
-    log('[*] Running read-only preflight checks (system, misc, boot/vbmeta images)...')
+    log('[*] Running read-only preflight checks (OTA/slot, system, misc, boot/vbmeta images)...')
+    dev.check_ota_and_slots(slot)
     sp_plan = dev.preflight_syspatch(slot, build)
     misc_zero = dev.misc_is_zero()
     log('    misc BCB zero: %s' % misc_zero)

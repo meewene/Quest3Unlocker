@@ -399,16 +399,48 @@ class QuestDevice:
                             'slaves': [s for s in slaves.split(',') if s]}
         return dm
 
-    def find_system_device(self, slot, image_size):
-        """Locate the writable dm-linear device holding system_<slot>.
+    def check_ota_and_slots(self, slot):
+        dm = self._dm_table()
+        cows = sorted(i['name'] for i in dm.values()
+                      if 'cow' in i['name'].lower() or 'snapshot' in i['name'].lower())
+        if cows:
+            raise UnlockError('Virtual A/B OTA snapshot is active (%s). Wait for the update merge to finish '
+                              'and reboot before running.' % ', '.join(cows))
+        code, out = self.root_capture(
+            'bc=$(command -v bootctl 2>/dev/null || true)\n'
+            'if [ -z "$bc" ]; then echo "Q3_BOOTCTL=none"; exit 0; fi\n'
+            'cur=$("$bc" get-current-slot 2>/dev/null || true)\n'
+            'act=$("$bc" get-active-boot-slot 2>/dev/null || true)\n'
+            'echo "Q3_CUR=$cur"\n'
+            'echo "Q3_ACT=$act"\n'
+            'if [ "$cur" = "0" ] || [ "$cur" = "1" ]; then\n'
+            '  "$bc" is-slot-marked-successful "$cur" >/dev/null 2>&1\n'
+            '  echo "Q3_SUCC=$?"\n'
+            'fi', timeout=20)
+        if code != 0:
+            return
+        vals = {}
+        for line in out.splitlines():
+            if '=' in line:
+                k, v = line.split('=', 1)
+                vals[k.strip()] = v.strip()
+        slot_idx = '0' if slot == 'a' else '1'
+        cur = vals.get('Q3_CUR', '')
+        act = vals.get('Q3_ACT', '')
+        succ = vals.get('Q3_SUCC', '')
+        if cur in ('0', '1') and cur != slot_idx:
+            raise UnlockError('bootctl current slot (%s) disagrees with ro.boot.slot_suffix (_%s). '
+                              'Refusing to continue.' % (cur, slot))
+        if act in ('0', '1') and act != slot_idx:
+            other = 'a' if act == '0' else 'b'
+            raise UnlockError('A pending OTA update has already switched the next-boot active slot to %s '
+                              '(currently running slot %s). Reboot or cancel the pending update before running.'
+                              % (other, slot))
+        if succ and succ not in ('0', '64'):
+            raise UnlockError('Current slot %s is not marked boot-successful yet (e.g. right after an OTA or sideload). '
+                              'Wait 1-2 minutes for boot verification to finish, then re-run.' % slot)
 
-        On an unlocked headset (vbmeta flags=3) the top-level ``system_<slot>``
-        is the plain linear mapping. On a stock locked headset a dm-verity
-        device may sit on top of it (either named ``system_<slot>`` itself or
-        ``system_<slot>-verity``), so prefer the device named ``system_<slot>``
-        that has no dm slave, otherwise walk down the slave chain to the linear
-        mapping of the same size.
-        """
+    def find_system_device(self, slot, image_size):
         dm = self._dm_table()
 
         def is_dm(name):
@@ -419,9 +451,15 @@ class QuestDevice:
             return i['size'] == image_size and not any(is_dm(s) for s in i['slaves'])
 
         want = 'system_%s' % slot
+        cows = sorted(i['name'] for i in dm.values()
+                      if i['name'].startswith(want)
+                      and ('cow' in i['name'].lower() or 'snapshot' in i['name'].lower()))
+        if cows:
+            raise UnlockError('Virtual A/B OTA snapshot is active on %s (%s). Wait for the update merge to finish '
+                              'and reboot before running.' % (want, ', '.join(cows)))
         exact = [d for d, i in dm.items() if i['name'] == want]
         cands = exact + [d for d, i in dm.items()
-                         if i['name'].startswith(want) and 'cow' not in i['name'] and d not in exact]
+                         if i['name'].startswith(want) and d not in exact]
         pick = None
         for d in cands:
             if is_linear_candidate(d):
@@ -436,22 +474,22 @@ class QuestDevice:
                     if s in seen:
                         continue
                     seen.add(s)
-                    if s in dm and 'cow' not in dm[s]['name']:
+                    if s in dm:
+                        sname = dm[s]['name'].lower()
+                        if 'cow' in sname or 'snapshot' in sname:
+                            raise UnlockError('Virtual A/B OTA snapshot slave %s is active under %s. '
+                                              'Wait for the update merge to finish and reboot before running.'
+                                              % (dm[s]['name'], want))
                         if is_linear_candidate(s):
                             pick = s
                             break
                         stack.extend(dm[s]['slaves'])
                 if pick:
                     break
-        if pick is None and cands:
-            pick = cands[0]
         if pick is None:
             names = ', '.join('%s=%s' % (d, i['name']) for d, i in sorted(dm.items()))
-            raise UnlockError('could not find the system_%s block device (dm devices: %s)' % (slot, names))
-        info = dm[pick]
-        if info['size'] != image_size:
-            raise UnlockError('system_%s device %s has unexpected size %d (expected %d)'
-                              % (slot, pick, info['size'], image_size))
+            raise UnlockError('could not find a writable linear system_%s block device of size %d (dm devices: %s)'
+                              % (slot, image_size, names))
         return '/dev/block/' + pick
 
     def _read_block_hashes(self, dev, bs, blocks):
