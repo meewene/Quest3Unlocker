@@ -556,9 +556,15 @@ class QuestDevice:
 
     def _read_block_hashes(self, dev, bs, blocks):
         res = []
+        tmp = '/data/local/tmp/q3_blk_%s.bin' % os.urandom(4).hex()
         for b in blocks:
-            c, o = self.root_capture('dd if=%s bs=%d skip=%d count=1 2>/dev/null | sha256sum'
-                                     % (dev, bs, b['block']), timeout=30)
+            c, o = self.root_capture(
+                'set -e\n'
+                'trap \'rm -f %s\' EXIT\n'
+                'dd if=%s of=%s bs=%d skip=%d count=1 2>/dev/null\n'
+                'sz=$(wc -c < %s)\n'
+                '[ "$sz" -eq %d ]\n'
+                'sha256sum %s' % (tmp, dev, tmp, bs, b['block'], tmp, bs, tmp), timeout=30)
             mm = re.search(r'\b([0-9a-f]{64})\b', o.lower())
             if c != 0 or not mm:
                 raise UnlockError('failed to read system block %d (rc=%s out=%r)'
@@ -572,6 +578,33 @@ class QuestDevice:
         if c != 0 or not mm:
             raise UnlockError('could not read system partition %s (rc=%s out=%r)' % (dev, c, o[-300:]))
         return mm.group(1)
+
+    def _write_syspatch_blocks(self, dev, bs, target_blocks, field):
+        blob = b''.join(base64.b64decode(b[field]) for b in target_blocks)
+        local = os.path.join(self.work_dir, 'q3_syspatch_blocks.bin')
+        remote = '/data/local/tmp/q3_syspatch_blocks.bin'
+        with open(local, 'wb') as f:
+            f.write(blob)
+        try:
+            self.push(local, remote, timeout=30)
+            cmds = ['blockdev --setrw %s' % dev,
+                    'ro=$(blockdev --getro %s); [ "$ro" = "0" ] || { echo "device still read-only"; exit 3; }' % dev]
+            for i, b in enumerate(target_blocks):
+                cmds.append('dd if=%s of=%s bs=%d skip=%d seek=%d count=1 conv=notrunc 2>&1'
+                            % (remote, dev, bs, i, b['block']))
+            cmds.append('sync')
+            code, out = self.root_capture('set -e\n' + '\n'.join(cmds), timeout=60)
+            return code, out
+        finally:
+            try:
+                self.root_capture('rm -f %s' % remote, timeout=15)
+            except Exception:
+                pass
+            try:
+                if os.path.exists(local):
+                    os.remove(local)
+            except OSError:
+                pass
 
     def preflight_syspatch(self, slot, build):
         with open(os.path.join(self.res, 'assets', 'syspatch.json')) as f:
@@ -608,6 +641,13 @@ class QuestDevice:
                      'system modifications are present). Skipping the system patch.'
                      % (slot, pre_hash[:16], sp['final_sha256'][:16]))
             return {'status': 'already', 'dev': dev, 'bs': bs, 'blocks': blocks, 'sp': sp, 'need': []}
+        if any(s == 'after' for s in states) and any(s == 'before' for s in states):
+            need = [b for b, s in zip(blocks, states) if s == 'before']
+            done = len(blocks) - len(need)
+            self.log('[!] Detected interrupted /system patch (%d/%d blocks already patched); '
+                     'will finish remaining %d block(s) and verify full SHA-256.'
+                     % (done, len(blocks), len(need)))
+            return {'status': 'partial', 'dev': dev, 'bs': bs, 'blocks': blocks, 'sp': sp, 'need': need}
         if pre_hash != sp['stock_sha256']:
             raise UnlockError(
                 'system_%s on the headset does not match the expected 5314 stock image '
@@ -630,42 +670,47 @@ class QuestDevice:
         need = plan['need']
         self.log('    Applying %d block(s) to %s...' % (len(need), dev))
 
-        blob = b''.join(base64.b64decode(b['after_b64']) for b in need)
-        local = os.path.join(self.work_dir, 'q3_syspatch_blocks.bin')
-        with open(local, 'wb') as f:
-            f.write(blob)
-        remote = '/data/local/tmp/q3_syspatch_blocks.bin'
-        self.push(local, remote, timeout=30)
+        def rollback():
+            try:
+                rc_rb, out_rb = self._write_syspatch_blocks(dev, bs, need, 'before_b64')
+                if rc_rb == 0:
+                    self.log('    [!] Rolled back %d /system block(s) to pre-write bytes.' % len(need))
+                else:
+                    self.log('    [!] Rollback of /system blocks failed (rc=%s out=%r)' % (rc_rb, out_rb[-200:]))
+            except Exception as e:
+                self.log('    [!] Rollback of /system blocks raised: %s' % e)
 
-        cmds = ['blockdev --setrw %s' % dev,
-                'ro=$(blockdev --getro %s); [ "$ro" = "0" ] || { echo "device still read-only"; exit 3; }' % dev]
-        for i, b in enumerate(need):
-            cmds.append('dd if=%s of=%s bs=%d skip=%d seek=%d count=1 conv=notrunc 2>&1'
-                        % (remote, dev, bs, i, b['block']))
-        cmds.append('sync')
-        code, out = self.root_capture('set -e\n' + '\n'.join(cmds), timeout=60)
+        code, out = self._write_syspatch_blocks(dev, bs, need, 'after_b64')
         if code != 0:
+            rollback()
             raise UnlockError('writing system patch blocks failed (rc=%s out=%r)' % (code, out[-400:]))
         self.log('    wrote %d block(s) to %s; verifying readback...' % (len(need), dev))
 
         cur2 = self._read_block_hashes(dev, bs, blocks)
         for b, h in zip(blocks, cur2):
             if h != b['after_sha256']:
+                rollback()
                 raise UnlockError('system block %d readback mismatch after write (%s... != %s...)'
                                   % (b['block'], h[:16], b['after_sha256'][:16]))
         post_hash = self._full_hash(dev, 'sync\n')
-        self.root_capture('rm -f /data/local/tmp/q3_syspatch_blocks.bin', timeout=15)
         if post_hash != sp['final_sha256']:
+            rollback()
             raise UnlockError('system full SHA-256 after patch is %s..., expected %s...'
                               % (post_hash[:16], sp['final_sha256'][:16]))
         self.log('[+] /system (slot %s) patched and verified: SHA-256 %s... = final.' % (slot, post_hash[:16]))
         return 'patched'
 
-    # ------------------------------------------------------------ flashing
     def misc_is_zero(self):
-        code, out = self.root_capture('dd if=/dev/block/by-name/misc bs=1024 count=1 2>/dev/null | sha256sum')
+        tmp = '/data/local/tmp/q3_misc_%s.bin' % os.urandom(4).hex()
+        code, out = self.root_capture(
+            'set -e\n'
+            'trap \'rm -f %s\' EXIT\n'
+            'dd if=/dev/block/by-name/misc of=%s bs=1024 count=1 2>/dev/null\n'
+            'sz=$(wc -c < %s)\n'
+            '[ "$sz" -eq 1024 ]\n'
+            'sha256sum %s' % (tmp, tmp, tmp, tmp), timeout=30)
         m = re.search(r'\b([0-9a-f]{64})\b', out.lower())
-        return bool(m) and m.group(1) == hashlib.sha256(b'\x00' * 1024).hexdigest()
+        return code == 0 and bool(m) and m.group(1) == hashlib.sha256(b'\x00' * 1024).hexdigest()
 
     def prepare_boot_image(self, build):
         with open(os.path.join(self.res, 'assets', 'images', 'manifest.json')) as f:
