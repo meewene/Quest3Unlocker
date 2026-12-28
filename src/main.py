@@ -227,9 +227,9 @@ def run_unlock(dev, log, args, state=None):
     else:
         rop_unlock.init_tw(os.path.join(dev.res, 'tw'))
         tcp = dev.start_cc_passthrough(unlock_core.PORT)
-        state['rpmb_touching'] = True
         try:
             hit = rop_unlock.do_stage0(tcp, log)
+            state['rpmb_touching'] = True
             if flags == 0x1c:
                 rop_unlock.perform_ovr_write(tcp, hit, 'normal', dev.el1_rpmb_dump, log)
                 state['rpmb_unlocked'] = True
