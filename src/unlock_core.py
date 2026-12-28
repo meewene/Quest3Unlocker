@@ -454,8 +454,26 @@ class QuestDevice:
                               % (slot, pick, info['size'], image_size))
         return '/dev/block/' + pick
 
-    def apply_syspatch(self, slot, build):
-        """Apply the 4-block /system patch directly to the live dm device."""
+    def _read_block_hashes(self, dev, bs, blocks):
+        res = []
+        for b in blocks:
+            c, o = self.root_capture('dd if=%s bs=%d skip=%d count=1 2>/dev/null | sha256sum'
+                                     % (dev, bs, b['block']), timeout=30)
+            mm = re.search(r'\b([0-9a-f]{64})\b', o.lower())
+            if c != 0 or not mm:
+                raise UnlockError('failed to read system block %d (rc=%s out=%r)'
+                                  % (b['block'], c, o[-200:]))
+            res.append(mm.group(1))
+        return res
+
+    def _full_hash(self, dev, prefix=''):
+        c, o = self.root_capture(prefix + 'sha256sum %s' % dev, timeout=300)
+        mm = re.search(r'\b([0-9a-f]{64})\b', o.lower())
+        if c != 0 or not mm:
+            raise UnlockError('could not read system partition %s (rc=%s out=%r)' % (dev, c, o[-300:]))
+        return mm.group(1)
+
+    def preflight_syspatch(self, slot, build):
         with open(os.path.join(self.res, 'assets', 'syspatch.json')) as f:
             data = json.load(f)
         if build not in data['builds']:
@@ -467,28 +485,8 @@ class QuestDevice:
         dev = self.find_system_device(slot, image_size)
         self.log('[*] System device for slot %s (build %s): %s' % (slot, build, dev))
 
-        def read_block_hashes():
-            res = []
-            for b in blocks:
-                c, o = self.root_capture('dd if=%s bs=%d skip=%d count=1 2>/dev/null | sha256sum'
-                                         % (dev, bs, b['block']), timeout=30)
-                mm = re.search(r'\b([0-9a-f]{64})\b', o.lower())
-                if c != 0 or not mm:
-                    raise UnlockError('failed to read system block %d (rc=%s out=%r)'
-                                      % (b['block'], c, o[-200:]))
-                res.append(mm.group(1))
-            return res
-
-        def full_hash(prefix=''):
-            c, o = self.root_capture(prefix + 'sha256sum %s' % dev, timeout=300)
-            mm = re.search(r'\b([0-9a-f]{64})\b', o.lower())
-            if c != 0 or not mm:
-                raise UnlockError('could not read system partition %s (rc=%s out=%r)' % (dev, c, o[-300:]))
-            return mm.group(1)
-
-        # --- read-only phase: decide whether the patch is needed at all ---
-        pre_hash = full_hash()
-        cur = read_block_hashes()
+        pre_hash = self._full_hash(dev)
+        cur = self._read_block_hashes(dev, bs, blocks)
         states = []
         for b, h in zip(blocks, cur):
             if h == b['before_sha256']:
@@ -503,13 +501,13 @@ class QuestDevice:
             if any(s != 'after' for s in states):
                 raise UnlockError('system full hash matches final but patch blocks differ')
             self.log('[=] /system (slot %s) is already patched (SHA-256 %s... = final).' % (slot, pre_hash[:16]))
-            return 'already'
+            return {'status': 'already', 'dev': dev, 'bs': bs, 'blocks': blocks, 'sp': sp, 'need': []}
         if all(s == 'after' for s in states):
             self.log('[=] /system (slot %s): all 4 boot-fix blocks already contain the patched bytes '
                      '(whole-image SHA-256 %s... differs from the reference final %s...; other unrelated '
                      'system modifications are present). Skipping the system patch.'
                      % (slot, pre_hash[:16], sp['final_sha256'][:16]))
-            return 'already'
+            return {'status': 'already', 'dev': dev, 'bs': bs, 'blocks': blocks, 'sp': sp, 'need': []}
         if pre_hash != sp['stock_sha256']:
             raise UnlockError(
                 'system_%s on the headset does not match the expected 5314 stock image '
@@ -517,9 +515,20 @@ class QuestDevice:
                 % (slot, pre_hash[:16], sp['stock_sha256'][:16], sp['final_sha256'][:16]))
         if any(s != 'before' for s in states):
             raise UnlockError('system full hash is stock but patch blocks are inconsistent - refusing to write')
-        self.log('    Stock system SHA-256 matches expected (%s...); applying %d block(s)...'
+        self.log('    Stock system SHA-256 matches expected (%s...); %d block(s) ready to patch.'
                  % (pre_hash[:16], len(blocks)))
-        need = list(blocks)
+        return {'status': 'need', 'dev': dev, 'bs': bs, 'blocks': blocks, 'sp': sp, 'need': list(blocks)}
+
+    def apply_syspatch(self, slot, build, preflight=None):
+        plan = preflight if preflight is not None else self.preflight_syspatch(slot, build)
+        if plan['status'] == 'already':
+            return 'already'
+        dev = plan['dev']
+        bs = plan['bs']
+        blocks = plan['blocks']
+        sp = plan['sp']
+        need = plan['need']
+        self.log('    Applying %d block(s) to %s...' % (len(need), dev))
 
         blob = b''.join(base64.b64decode(b['after_b64']) for b in need)
         local = os.path.join(self.work_dir, 'q3_syspatch_blocks.bin')
@@ -539,12 +548,12 @@ class QuestDevice:
             raise UnlockError('writing system patch blocks failed (rc=%s out=%r)' % (code, out[-400:]))
         self.log('    wrote %d block(s) to %s; verifying readback...' % (len(need), dev))
 
-        cur2 = read_block_hashes()
+        cur2 = self._read_block_hashes(dev, bs, blocks)
         for b, h in zip(blocks, cur2):
             if h != b['after_sha256']:
                 raise UnlockError('system block %d readback mismatch after write (%s... != %s...)'
                                   % (b['block'], h[:16], b['after_sha256'][:16]))
-        post_hash = full_hash('sync\n')
+        post_hash = self._full_hash(dev, 'sync\n')
         self.root_capture('rm -f /data/local/tmp/q3_syspatch_blocks.bin', timeout=15)
         if post_hash != sp['final_sha256']:
             raise UnlockError('system full SHA-256 after patch is %s..., expected %s...'
@@ -617,6 +626,31 @@ class QuestDevice:
             raise UnlockError('fastboot %s failed (rc=%s): %s' % (label, rc, txt[-500:]))
         return txt
 
+    def verify_vbmeta_images(self, build):
+        images_dir = os.path.join(self.res, 'assets', 'images')
+        with open(os.path.join(images_dir, 'manifest.json')) as f:
+            man = json.load(f)
+        if build not in man['vbmeta']:
+            raise UnlockError('no bundled vbmeta images for build %r' % build)
+        vb = man['vbmeta'][build]
+        paths = {}
+        for key in ('vbmeta', 'vbmeta_system'):
+            ent = vb[key]
+            path = os.path.join(images_dir, ent['file'])
+            if not os.path.exists(path):
+                raise UnlockError('missing bundled %s image for build %s' % (key, build))
+            with open(path, 'rb') as f:
+                data = f.read()
+            if len(data) != 65536 or data[:4] != b'AVB0':
+                raise UnlockError('bundled %s image for build %s has invalid AVB0 header' % (key, build))
+            flags = int.from_bytes(data[120:124], 'big')
+            if flags != 0:
+                raise UnlockError('bundled %s image for build %s has unexpected flags %#x' % (key, build, flags))
+            if hashlib.sha256(data).hexdigest() != ent['sha256']:
+                raise UnlockError('bundled %s image for build %s failed its integrity check' % (key, build))
+            paths[key] = path
+        return paths
+
     def flash_boot_fix(self, slot, build, misc_zero):
         rc, out, err = self.fb(['getvar', 'unlocked'], timeout=20)
         txt = out + err
@@ -635,20 +669,15 @@ class QuestDevice:
         else:
             self.log('    misc BCB is already zero - skipping misc erase.')
 
-        images_dir = os.path.join(self.res, 'assets', 'images')
-        with open(os.path.join(images_dir, 'manifest.json')) as f:
-            man = json.load(f)
-        if build not in man['vbmeta']:
-            raise UnlockError('no bundled vbmeta images for build %r' % build)
-        vb = man['vbmeta'][build]
+        vb_paths = self.verify_vbmeta_images(build)
         boot_img = self.prepare_boot_image(build)
         self._fb_checked(self.fb(['--disable-verity', '--disable-verification',
                                   'flash', 'vbmeta_%s' % slot,
-                                  os.path.join(images_dir, vb['vbmeta']['file'])], timeout=60),
+                                  vb_paths['vbmeta']], timeout=60),
                          'flash vbmeta_%s (disable-verity/verification)' % slot)
         self._fb_checked(self.fb(['--disable-verity', '--disable-verification',
                                   'flash', 'vbmeta_system_%s' % slot,
-                                  os.path.join(images_dir, vb['vbmeta_system']['file'])], timeout=60),
+                                  vb_paths['vbmeta_system']], timeout=60),
                          'flash vbmeta_system_%s (disable-verity/verification)' % slot)
         self._fb_checked(self.fb(['flash', 'boot_%s' % slot, boot_img], timeout=240),
                          'flash boot_%s' % slot)

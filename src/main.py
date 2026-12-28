@@ -110,10 +110,8 @@ def run_unlock(dev, log, args):
     slot = slot_suffix[1:]
     log('[*] Target: Quest 3 slot %s, build %s' % (slot, build))
 
-    # --- Step 1: root (persistent if already rooted, otherwise Tiramisu temp root) ---
     dev.ensure_root()
 
-    # --- Step 2: read RPMB OVR0 unlock flags, run keymaster64 ROP if needed ---
     log('')
     log('[*] Reading RPMB OVR0 unlock flags via EL1 helper...')
     rpmb_pre = dev.el1_rpmb_dump()
@@ -121,6 +119,19 @@ def run_unlock(dev, log, args):
     log('    RPMB OVR0 flags = %#x' % flags)
     if flags not in (0x1c, 0x1d, 0x1f):
         raise UnlockError('Unexpected RPMB OVR0 flags %#x - refusing to modify this headset.' % flags)
+
+    log('')
+    log('[*] Running read-only preflight checks (system, misc, boot/vbmeta images)...')
+    sp_plan = dev.preflight_syspatch(slot, build)
+    misc_zero = dev.misc_is_zero()
+    log('    misc BCB zero: %s' % misc_zero)
+    already_patched = (flags == 0x1f and sp_plan['status'] == 'already'
+                       and dev.boot_fix_already_applied(slot, build, 'already'))
+    if not already_patched:
+        dev.verify_vbmeta_images(build)
+        dev.prepare_boot_image(build)
+
+    log('')
     if flags == 0x1f:
         log('[=] Bootloader + critical unlock already set in RPMB (flags=0x1f) - skipping keymaster exploit.')
     else:
@@ -145,16 +156,12 @@ def run_unlock(dev, log, args):
                               'Stopping before flashing.' % flags_post)
         log('[+] Bootloader unlock + critical unlock written and verified (0x1f).')
 
-    # --- Step 3: patch the live /system partition (4 blocks) ---
     log('')
     log('[*] Applying /system boot fix (4-block patch)...')
-    syspatch_status = dev.apply_syspatch(slot, build)
-    misc_zero = dev.misc_is_zero()
-    log('    misc BCB zero: %s' % misc_zero)
+    dev.apply_syspatch(slot, build, preflight=sp_plan)
 
-    # --- Step 4: flash boot/vbmeta unless the headset is already in final state ---
     log('')
-    if dev.boot_fix_already_applied(slot, build, syspatch_status):
+    if already_patched:
         log('[=] Headset is already running the fully patched state '
             '(unlock flags, /system patch, boot image and vbmeta flags all verified).')
         log('[*] Verifying final state on the current boot...')
