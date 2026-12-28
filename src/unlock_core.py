@@ -113,7 +113,10 @@ class QuestDevice:
         self.serial = serial
         self.root_mode = None
         self.su_path = 'su'
+        self.su_cmd = ['su']
         self._cc_port = PORT
+        self._last_syspatch_clean = False
+        self._last_write_pre_dd = False
         self.work_dir = os.path.join(data_dir, 'work')
         os.makedirs(self.work_dir, exist_ok=True)
 
@@ -374,17 +377,30 @@ class QuestDevice:
         return False
 
     # --------------------------------------------------------------- root
+    @staticmethod
+    def _has_uid0(out):
+        return bool(re.search(r'\buid=0\(', out or ''))
+
     def detect_root(self):
         self.root_mode = None
         rc, out, err = self._run_adb(['shell', 'id'], timeout=8)
-        if 'uid=0' in out:
+        if self._has_uid0(out):
             self.root_mode = 'shell'
             return True
+        probe = b'id\nexit\n'
         for cand in SU_CANDIDATES:
-            rc, out, err = self._run_adb(['shell', '%s -c id 2>&1' % cand], timeout=8)
-            if 'uid=0' in out:
+            rc, out, err = self._run_adb(['shell', cand], timeout=8, stdin_bytes=probe)
+            if self._has_uid0(out):
                 self.root_mode = 'su'
                 self.su_path = cand
+                self.su_cmd = [cand]
+                return True
+            sh_cmd = '%s -c /system/bin/sh' % cand
+            rc2, out2, err2 = self._run_adb(['shell', sh_cmd], timeout=8, stdin_bytes=probe)
+            if self._has_uid0(out2):
+                self.root_mode = 'su'
+                self.su_path = cand
+                self.su_cmd = [sh_cmd]
                 return True
         return False
 
@@ -395,7 +411,7 @@ class QuestDevice:
         payload = (script.rstrip('\n') + '\necho __Q3_EXIT__=$?\nexit\n').encode('utf-8')
         if self.root_mode == 'shell':
             return self._run_adb(['shell'], timeout=timeout, stdin_bytes=payload)
-        return self._run_adb(['shell', self.su_path], timeout=timeout, stdin_bytes=payload)
+        return self._run_adb(['shell'] + list(self.su_cmd), timeout=timeout, stdin_bytes=payload)
 
     def root_capture(self, cmd, timeout=90):
         nonce = os.urandom(6).hex()
@@ -435,15 +451,25 @@ class QuestDevice:
 
     def push_device_tools(self):
         dev_dir = os.path.join(self.res, 'assets', 'device')
+        prep = 'pkill -x cc_passthrough 2>/dev/null || true; rm -f /data/local/tmp/rb_bl /data/local/tmp/rpmb_dump /data/local/tmp/cc_passthrough'
+        if self.root_mode:
+            try:
+                self.root_capture(prep, timeout=15)
+            except Exception:
+                self.shell_text(prep, timeout=15)
+        else:
+            self.shell_text(prep, timeout=15)
         for name, remote in (('rb_bl', '/data/local/tmp/rb_bl'),
                              ('rpmb_dump', '/data/local/tmp/rpmb_dump'),
                              ('cc_passthrough', '/data/local/tmp/cc_passthrough')):
             self.push(os.path.join(dev_dir, name), remote, timeout=90)
-        self.shell_text('chmod 755 /data/local/tmp/rb_bl /data/local/tmp/rpmb_dump /data/local/tmp/cc_passthrough', timeout=15)
+        rc, out = self.shell_text('chmod 755 /data/local/tmp/rb_bl /data/local/tmp/rpmb_dump /data/local/tmp/cc_passthrough', timeout=15)
+        if rc != 0:
+            raise UnlockError('chmod device tools failed (rc=%s out=%r)' % (rc, out[-200:]))
 
     def push_tiramisu_bundle(self):
         tira = os.path.join(self.res, 'assets', 'tiramisu')
-        self.shell_text('mkdir -p /data/local/tmp/.tiramisu', timeout=15)
+        self.shell_text('pkill -x tiramisu_exp 2>/dev/null || true; rm -f /data/local/tmp/tiramisu_exp; mkdir -p /data/local/tmp/.tiramisu', timeout=15)
         for local, remote in (
             (os.path.join(tira, 'libtiramisu.so'), '/data/local/tmp/tiramisu_exp'),
             (os.path.join(tira, 'tiramisu-root'), '/data/local/tmp/.tiramisu/tiramisu-root'),
@@ -452,13 +478,15 @@ class QuestDevice:
             (os.path.join(tira, 'SukiSU_Nova.apk'), '/data/local/tmp/.tiramisu/SukiSU_Nova.apk'),
         ):
             self.push(local, remote, timeout=180)
-        self.shell_text('chmod 755 /data/local/tmp/tiramisu_exp /data/local/tmp/.tiramisu/*', timeout=15)
+        rc, out = self.shell_text('chmod 755 /data/local/tmp/tiramisu_exp /data/local/tmp/.tiramisu/*', timeout=15)
+        if rc != 0:
+            raise UnlockError('chmod tiramisu bundle failed (rc=%s out=%r)' % (rc, out[-200:]))
         self.push_device_tools()
 
     def ensure_root(self, timeout=150, build=None):
         if self.detect_root():
             self.log('[+] Root already available (%s).'
-                     % ('persistent root adb shell' if self.root_mode == 'shell' else 'su'))
+                     % ('persistent root adb shell' if self.root_mode == 'shell' else self.su_path))
             self.push_device_tools()
             return
         if build is not None and build not in TIRAMISU_BUILDS:
@@ -468,7 +496,6 @@ class QuestDevice:
                 % (', '.join(TIRAMISU_BUILDS), build, TIRAMISU_BUILDS[0]))
         self.log('[*] No root yet - deploying Tiramisu temporary root (takes ~30-90s)...')
         self.push_tiramisu_bundle()
-        self.shell_text('pkill -x tiramisu_exp 2>/dev/null || true', timeout=10)
         self.shell_text('setsid /data/local/tmp/tiramisu_exp > /data/local/tmp/tira_now.log 2>&1 < /dev/null &', timeout=15)
         self.log('    Tiramisu launched; waiting for root...')
         t0 = time.time()
@@ -478,7 +505,7 @@ class QuestDevice:
             time.sleep(3)
             if self.detect_root():
                 self.log('[+] Tiramisu root ready after %.0fs (%s).'
-                         % (time.time() - t0, 'root adb shell' if self.root_mode == 'shell' else 'su'))
+                         % (time.time() - t0, 'root adb shell' if self.root_mode == 'shell' else self.su_path))
                 time.sleep(3)
                 self.push_device_tools()
                 return
@@ -541,7 +568,13 @@ class QuestDevice:
 
     def start_cc_passthrough(self, port=PORT, timeout=60):
         self._cc_port = port
-        f_rc, f_out, f_err = self._run_adb(['forward', 'tcp:%d' % port, 'tcp:%d' % port], timeout=15)
+        _, flist, _ = run_process([self.adb_exe, 'forward', '--list'], timeout=10)
+        target_tok = 'tcp:%d' % port
+        for line in flist.splitlines():
+            parts = line.split()
+            if len(parts) >= 2 and parts[1] == target_tok:
+                run_process([self.adb_exe, '-s', parts[0], 'forward', '--remove', target_tok], timeout=10)
+        f_rc, f_out, f_err = self._run_adb(['forward', target_tok, target_tok], timeout=15)
         if f_rc != 0:
             raise UnlockError('adb forward tcp:%d failed (rc=%s): %s'
                               % (port, f_rc, (f_out + f_err).strip()[-300:]))
@@ -564,7 +597,10 @@ class QuestDevice:
             except Exception as e:
                 last = e
                 if tcp is not None:
-                    tcp.close()
+                    try:
+                        tcp.close()
+                    except Exception:
+                        pass
                 time.sleep(1.0)
         try:
             _, logtxt = self.root_capture(
@@ -907,18 +943,29 @@ class QuestDevice:
 
     def _write_syspatch_blocks(self, dev, bs, target_blocks, field):
         blob = b''.join(base64.b64decode(b[field]) for b in target_blocks)
-        local = os.path.join(self.work_dir, 'q3_syspatch_blocks.bin')
-        remote = '/data/local/tmp/q3_syspatch_blocks.bin'
+        want_len = len(blob)
+        want_sha = hashlib.sha256(blob).hexdigest()
+        nonce = os.urandom(4).hex()
+        local = os.path.join(self.work_dir, 'q3_syspatch_%s.bin' % nonce)
+        remote = '/data/local/tmp/q3_syspatch_%s.bin' % nonce
+        self._last_write_pre_dd = True
         with open(local, 'wb') as f:
             f.write(blob)
         try:
             self.push(local, remote, timeout=30)
-            cmds = ['blockdev --setrw %s' % dev,
-                    'ro=$(blockdev --getro %s); [ "$ro" = "0" ] || { echo "device still read-only"; exit 3; }' % dev]
+            cmds = [
+                'sz=$(wc -c < %s); [ "$sz" -eq %d ] || { echo "pushed blob size mismatch ($sz != %d)"; exit 4; }'
+                % (remote, want_len, want_len),
+                'set -- $(sha256sum %s); [ "$1" = "%s" ] || { echo "pushed blob sha256 mismatch ($1 != %s)"; exit 4; }'
+                % (remote, want_sha, want_sha),
+                'blockdev --setrw %s' % dev,
+                'ro=$(blockdev --getro %s); [ "$ro" = "0" ] || { echo "device still read-only"; exit 3; }' % dev,
+            ]
             for i, b in enumerate(target_blocks):
                 cmds.append('dd if=%s of=%s bs=%d skip=%d seek=%d count=1 conv=notrunc 2>&1'
                             % (remote, dev, bs, i, b['block']))
             cmds.append('sync')
+            self._last_write_pre_dd = False
             code, out = self.root_capture('set -e\n' + '\n'.join(cmds), timeout=60)
             return code, out
         finally:
@@ -1012,9 +1059,14 @@ class QuestDevice:
                 self.log('    [!] Rollback of /system blocks raised: %s' % e)
             return False
 
-        code, out = self._write_syspatch_blocks(dev, bs, need, 'after_b64')
+        try:
+            code, out = self._write_syspatch_blocks(dev, bs, need, 'after_b64')
+        except UnlockError:
+            if was_stock and self._last_write_pre_dd:
+                self._last_syspatch_clean = True
+            raise
         if code != 0:
-            if code == 3:
+            if code in (3, 4):
                 if was_stock:
                     self._last_syspatch_clean = True
             else:
@@ -1092,7 +1144,13 @@ class QuestDevice:
 
     def reboot_to_bootloader(self, timeout=90):
         self.log('[*] Rebooting to bootloader via rb_bl (safe SYS_reboot path)...')
-        rb_rc, rb_out, rb_err = self.run_root_script('/data/local/tmp/rb_bl bootloader', timeout=15)
+        rb_rc, rb_out, rb_err = self.run_root_script(
+            'sync\n'
+            'chmod 755 /data/local/tmp/rb_bl\n'
+            '/data/local/tmp/rb_bl bootloader', timeout=15)
+        if '__Q3_EXIT__=' in (rb_out or ''):
+            rb_msg = ((rb_out or '') + ' ' + (rb_err or '')).strip()[-300:]
+            raise UnlockError('rb_bl returned without rebooting to bootloader (rc=%s out=%r)' % (rb_rc, rb_msg))
         if not self.wait_fastboot(timeout):
             rb_msg = (rb_out + ' ' + rb_err).strip()[-200:]
             extra = (' (rb_bl rc=%s out=%r)' % (rb_rc, rb_msg)) if rb_msg else ''
@@ -1101,6 +1159,7 @@ class QuestDevice:
                     else 'on Linux, verify USB/udev permissions for VIDs 2833/18d1 via --setup')
             raise UnlockError('headset did not enter fastboot mode within %ds%s (%s, then re-run with --resume-fastboot)'
                               % (timeout, extra, hint))
+        self.root_mode = None
         self.log('[+] Headset is in fastboot mode (serial %s).' % self.serial)
 
     def _fb_checked(self, res, label, require_okay=True, require_substr=None):
@@ -1298,11 +1357,11 @@ class QuestDevice:
 
     def is_root_now(self):
         rc, out, err = self._run_adb(['shell', 'id'], timeout=15)
-        if 'uid=0' in out:
+        if self._has_uid0(out):
             return True
         for cand in SU_CANDIDATES:
             rc, out, err = self._run_adb(['shell', '%s -c id 2>&1' % cand], timeout=15)
-            if 'uid=0' in out:
+            if self._has_uid0(out):
                 return True
         return False
 
@@ -1375,26 +1434,38 @@ class QuestDevice:
         return ok, checks
 
     # ------------------------------------------------------------ cleanup
-    def cleanup(self):
+    def cleanup(self, preserve_root=False):
         local_rpmb = os.path.join(self.work_dir, 'rpmb_dump.bin')
         try:
             if os.path.exists(local_rpmb):
                 os.remove(local_rpmb)
         except OSError:
             pass
+        try:
+            self._run_adb(['forward', '--remove', 'tcp:%d' % self._cc_port], timeout=10)
+        except Exception:
+            pass
         if not self.root_mode:
             return
-        script = (
-            'pkill -x cc_passthrough 2>/dev/null\n'
-            'rm -f /data/local/tmp/tiramisu_exp /data/local/tmp/tira_now.log '
-            '/data/local/tmp/tiramisu_once.log /data/local/tmp/cc_pt_stdout.log '
-            '/data/local/tmp/cc_pt.log /data/local/tmp/cc_pt_state.json '
-            '/data/local/tmp/cc_passthrough /data/local/tmp/rb_bl /data/local/tmp/rpmb_dump '
-            '/data/local/tmp/rpmb_dump.bin /data/local/tmp/q3_syspatch_blocks.bin '
-            '/data/local/tmp/su /data/local/tmp/q3_out*.txt /data/local/tmp/q3_rc*.txt '
-            '/data/local/tmp/q3_blk_*.bin /data/local/tmp/q3_misc_*.bin\n'
-            'rm -rf /data/local/tmp/.tiramisu /data/local/tmp/.tiramisu*\n'
-            'sync\n')
+        if preserve_root:
+            script = (
+                'pkill -x cc_passthrough 2>/dev/null\n'
+                'rm -f /data/local/tmp/rpmb_dump.bin /data/local/tmp/q3_syspatch*.bin '
+                '/data/local/tmp/q3_out*.txt /data/local/tmp/q3_rc*.txt '
+                '/data/local/tmp/q3_blk_*.bin /data/local/tmp/q3_misc_*.bin\n'
+                'sync\n')
+        else:
+            script = (
+                'pkill -x cc_passthrough 2>/dev/null\n'
+                'rm -f /data/local/tmp/tiramisu_exp /data/local/tmp/tira_now.log '
+                '/data/local/tmp/tiramisu_once.log /data/local/tmp/cc_pt_stdout.log '
+                '/data/local/tmp/cc_pt.log /data/local/tmp/cc_pt_state.json '
+                '/data/local/tmp/cc_passthrough /data/local/tmp/rb_bl /data/local/tmp/rpmb_dump '
+                '/data/local/tmp/rpmb_dump.bin /data/local/tmp/q3_syspatch*.bin '
+                '/data/local/tmp/su /data/local/tmp/q3_out*.txt /data/local/tmp/q3_rc*.txt '
+                '/data/local/tmp/q3_blk_*.bin /data/local/tmp/q3_misc_*.bin\n'
+                'rm -rf /data/local/tmp/.tiramisu /data/local/tmp/.tiramisu*\n'
+                'sync\n')
         try:
             self.run_root_script(script, timeout=30)
         except Exception:

@@ -138,9 +138,12 @@ def run_fastboot_resume(dev, log, args, saved=None):
     return cur_slot
 
 
-def run_unlock(dev, log, args):
+def run_unlock(dev, log, args, state=None):
+    if state is None:
+        state = {}
     saved = dev.load_pending_flash()
     if args.resume_fastboot:
+        state['syspatch_done'] = True
         return run_fastboot_resume(dev, log, args, saved=saved)
     if (saved and (not dev.serial or dev.serial == saved.get('serial'))
             and not any(s == saved.get('serial') for s, _ in dev.list_adb())):
@@ -151,6 +154,7 @@ def run_unlock(dev, log, args):
                     'Headset is in fastboot, but /system patching was interrupted before verification completed. '
                     'Refusing to auto-flash boot/vbmeta onto a potentially incomplete /system.')
             dev.serial = saved['serial']
+            state['syspatch_done'] = True
             log('[*] Detected headset in fastboot from an interrupted run; resuming flash...')
             return run_fastboot_resume(dev, log, args, saved=saved)
         if fb_no_perm:
@@ -210,6 +214,9 @@ def run_unlock(dev, log, args):
     log('    misc BCB zero: %s' % misc_zero)
     already_patched = (flags == 0x1f and sp_plan['status'] == 'already'
                        and dev.boot_fix_already_applied(slot, build, 'already'))
+    state['already_patched'] = already_patched
+    if flags in (0x1d, 0x1f):
+        state['rpmb_unlocked'] = True
     if not already_patched:
         dev.verify_vbmeta_images(build)
         dev.prepare_boot_image(build)
@@ -220,10 +227,12 @@ def run_unlock(dev, log, args):
     else:
         rop_unlock.init_tw(os.path.join(dev.res, 'tw'))
         tcp = dev.start_cc_passthrough(unlock_core.PORT)
+        state['rpmb_touching'] = True
         try:
             hit = rop_unlock.do_stage0(tcp, log)
             if flags == 0x1c:
                 rop_unlock.perform_ovr_write(tcp, hit, 'normal', dev.el1_rpmb_dump, log)
+                state['rpmb_unlocked'] = True
             rop_unlock.perform_ovr_write(tcp, hit, 'critical', dev.el1_rpmb_dump, log)
         finally:
             try:
@@ -237,6 +246,7 @@ def run_unlock(dev, log, args):
         if flags_post != 0x1f:
             raise UnlockError('RPMB OVR0 flags are %#x after ROP writes (expected 0x1f). '
                               'Stopping before flashing.' % flags_post)
+        state['rpmb_unlocked'] = True
         log('[+] Bootloader unlock + critical unlock written and verified (0x1f).')
 
     log('')
@@ -251,6 +261,7 @@ def run_unlock(dev, log, args):
         raise
     if not already_patched:
         dev.save_pending_flash(slot, build, misc_zero, stage='syspatch_verified')
+        state['syspatch_done'] = True
 
     log('')
     if already_patched:
@@ -355,6 +366,18 @@ def main(argv=None):
     log('')
     rc = 0
     dev = None
+    state = {}
+
+    def log_recovery_warning():
+        if state.get('completed') or state.get('already_patched'):
+            return
+        if state.get('syspatch_done'):
+            log('[!] IMPORTANT: /system has already been patched while boot/vbmeta flashing did not finish.')
+            log('    Do NOT wipe data. Keep or enter fastboot mode and re-run with --resume-fastboot.')
+        elif state.get('rpmb_unlocked') or state.get('rpmb_touching'):
+            log('[!] IMPORTANT: Bootloader unlock bits may already be written to RPMB while /system & boot are not done.')
+            log('    Do NOT reboot the headset - keep it awake on USB and re-run immediately (temporary root preserved).')
+
     try:
         interactive = bool(sys.stdin and sys.stdin.isatty())
         pf = linux_env.preflight_host(
@@ -378,7 +401,8 @@ def main(argv=None):
             return 1
         log('')
         dev = QuestDevice(log, serial=args.serial)
-        slot = run_unlock(dev, log, args)
+        slot = run_unlock(dev, log, args, state=state)
+        state['completed'] = True
         log('')
         log('=' * 72)
         log('  SUCCESS: Quest 3 unlocked + rooted + boot fix verified (slot %s).' % slot)
@@ -390,23 +414,26 @@ def main(argv=None):
     except UnlockError as e:
         log('')
         log('[!] ERROR: %s' % e)
+        log_recovery_warning()
         log('    Nothing further was attempted. Full log: %s' % log.path)
         rc = 2
     except KeyboardInterrupt:
         log('')
         log('[!] Interrupted by user. Full log: %s' % log.path)
+        log_recovery_warning()
         rc = 130
     except Exception as e:
         log('')
         log('[!] UNEXPECTED ERROR: %s' % e)
         log(traceback.format_exc())
+        log_recovery_warning()
         log('    Full log: %s' % log.path)
         rc = 3
     finally:
         if rc != 0 and dev is not None and dev.root_mode and dev.serial:
             try:
                 if any(s == dev.serial and st == 'device' for s, st in dev.list_adb()):
-                    dev.cleanup()
+                    dev.cleanup(preserve_root=True)
             except Exception:
                 pass
         log.close()
