@@ -24,6 +24,10 @@ except ImportError:
 
 PORT = 39527
 QUEST_USB_VIDS = ('2833', '18d1')
+QUEST_USB_KNOWN_PIDS = {
+    '2833': {'0186'},
+    '18d1': {'d00d'},
+}
 PLATFORM_TOOLS_URL = 'https://dl.google.com/android/repository/platform-tools-latest-linux.zip'
 ANDROID_TOOLS_VER = '35.0.2'
 ANDROID_TOOLS_SRC_URL = (
@@ -804,8 +808,9 @@ def check_udev_rules(
 
     vid_re = re.compile(r'ATTRS?\{idVendor\}\s*==\s*"([0-9a-fA-F]{4})"')
     vid_ne_re = re.compile(r'ATTRS?\{idVendor\}\s*!=\s*"([0-9a-fA-F]{4})"\s*,\s*GOTO\s*=\s*"([^"]+)"')
-    label_re = re.compile(r'LABEL\s*==\s*"([^"]+)"')
+    label_re = re.compile(r'LABEL\s*=\s*"([^"]+)"')
     pid_re = re.compile(r'ATTRS?\{idProduct\}\s*==\s*"([0-9a-fA-F]{4})"')
+    goto_adb_re = re.compile(r'GOTO\s*=\s*"(user|adb|adbfast|adbmtp|adbptp|adbrndis|adbcdc|adbuvc|adbmass|adbmidi|adbaud|android_usb_rule_match)"')
     mode_re = re.compile(r'MODE\s*:?=\s*"?0?([0-7]{3})"?')
     owner_re = re.compile(r'OWNER\s*:?=\s*"([^"]+)"')
     group_re = re.compile(r'GROUP\s*:?=\s*"([^"]+)"')
@@ -855,16 +860,21 @@ def check_udev_rules(
                     cur_block_vid = cand_vid if cand_vid in want else None
                     cur_block_end_label = mne.group(2) if cur_block_vid else None
                     continue
-                if cur_block_vid and not pid_re.search(line) and 'ENV{adb_user}="yes"' in line:
-                    matched_files.add(fpath)
-                    if adb_user_grants:
-                        covered.add(cur_block_vid)
-                    else:
-                        pending_groups.update(adb_user_pending)
-                        if adb_user_uaccess_inactive:
-                            uaccess_only_vids.add(cur_block_vid)
-                    continue
-                if pid_re.search(line):
+                if cur_block_vid:
+                    mp = pid_re.search(line)
+                    block_matches = (
+                        (not mp and ('ENV{adb_user}="yes"' in line or goto_adb_re.search(line)))
+                        or (mp and mp.group(1).lower() in QUEST_USB_KNOWN_PIDS.get(cur_block_vid, set())
+                            and ('ENV{adb_user}="yes"' in line or goto_adb_re.search(line)))
+                    )
+                    if block_matches:
+                        matched_files.add(fpath)
+                        if adb_user_grants:
+                            covered.add(cur_block_vid)
+                        else:
+                            pending_groups.update(adb_user_pending)
+                            if adb_user_uaccess_inactive:
+                                uaccess_only_vids.add(cur_block_vid)
                     continue
                 m = vid_re.search(line)
                 if not m:
@@ -872,7 +882,18 @@ def check_udev_rules(
                 vid = m.group(1).lower()
                 if vid not in want:
                     continue
+                mp = pid_re.search(line)
+                if mp and mp.group(1).lower() not in QUEST_USB_KNOWN_PIDS.get(vid, set()):
+                    continue
                 matched_files.add(fpath)
+                if goto_adb_re.search(line) or 'ENV{adb_user}="yes"' in line:
+                    if adb_user_grants:
+                        covered.add(vid)
+                    else:
+                        pending_groups.update(adb_user_pending)
+                        if adb_user_uaccess_inactive:
+                            uaccess_only_vids.add(vid)
+                    continue
                 g, pg, ui = _line_grants_access(
                     line, user_ctx, uaccess_active, group_gid_fn,
                     mode_re, owner_re, group_re, uaccess_re,
@@ -1543,6 +1564,22 @@ def _suggest_fixes(report, data_dir, from_source=False, log=print):
             log('    - Non-udev USB access: run as root or configure %s rules for USB VIDs 2833 & 18d1' % env['dev_mgr'])
 
 
+def _run_setup_cmd(cmd, label, allow_retry=True, auto_yes=False, log=print):
+    while True:
+        try:
+            rc = subprocess.call(cmd)
+        except OSError as e:
+            log('[!] %s could not be started: %s' % (label, e))
+            return False
+        if rc == 0:
+            return True
+        log('[!] %s failed (exit code %d).' % (label, rc))
+        if not allow_retry or auto_yes or not (sys.stdin and sys.stdin.isatty()):
+            return False
+        if not _ask_yes_no('Retry %s?' % label, default=True, auto_yes=False):
+            return False
+
+
 def run_setup(res_root, data_dir=None, auto_yes=False, from_source=False, log=print):
     data = data_dir or default_app_data_dir()
     report = audit_environment(res_root, data_dir=data, check_usb=True)
@@ -1567,15 +1604,15 @@ def run_setup(res_root, data_dir=None, auto_yes=False, from_source=False, log=pr
             cmd, cmd_str = pm_install_command(pm, ['android_tools'], esc)
             if cmd and _ask_yes_no('Install adb & fastboot via %s (%s)?' % (pm['name'], cmd_str), default=True, auto_yes=auto_yes):
                 log('[*] Running: %s' % cmd_str)
-                subprocess.check_call(cmd)
-                changed = True
-                adb_p = resolve_host_tool('adb', res_root=res_root, data_dir=data)
-                fb_p = resolve_host_tool('fastboot', res_root=res_root, data_dir=data)
-                adb_ok, _ = check_adb_binary(adb_p)
-                fb_ok, _, _ = check_fastboot_binary(fb_p)
-                installed = adb_ok and fb_ok
-                if not installed:
-                    log('[!] Distro android-tools package did not provide modern adb/fastboot; falling back to upstream.')
+                if _run_setup_cmd(cmd, 'installing adb/fastboot via %s' % pm['name'], allow_retry=True, auto_yes=auto_yes, log=log):
+                    changed = True
+                    adb_p = resolve_host_tool('adb', res_root=res_root, data_dir=data)
+                    fb_p = resolve_host_tool('fastboot', res_root=res_root, data_dir=data)
+                    adb_ok, _ = check_adb_binary(adb_p)
+                    fb_ok, _, _ = check_fastboot_binary(fb_p)
+                    installed = adb_ok and fb_ok
+                    if not installed:
+                        log('[!] Distro android-tools package did not provide modern adb/fastboot; falling back to upstream.')
         if not installed:
             can_prebuilt = (env['arch'] == 'x86_64' and env['libc'] == 'glibc' and not from_source)
             if can_prebuilt:
@@ -1591,8 +1628,8 @@ def run_setup(res_root, data_dir=None, auto_yes=False, from_source=False, log=pr
                     if cmd and _ask_yes_no('Install source build dependencies via %s (%s)?' % (pm['name'], cmd_str),
                                            default=True, auto_yes=auto_yes):
                         log('[*] Running: %s' % cmd_str)
-                        subprocess.check_call(cmd)
-                        changed = True
+                        if _run_setup_cmd(cmd, 'installing build dependencies via %s' % pm['name'], allow_retry=True, auto_yes=auto_yes, log=log):
+                            changed = True
                 if _ask_yes_no('Build adb & fastboot %s from source into %s?' % (ANDROID_TOOLS_VER, platform_tools_dir(data)),
                                default=True, auto_yes=auto_yes):
                     build_android_tools_from_source(data, log=log)
@@ -1618,8 +1655,8 @@ def run_setup(res_root, data_dir=None, auto_yes=False, from_source=False, log=pr
             if cmd and _ask_yes_no('Install Python build/venv prerequisites via %s (%s)?' % (pm['name'], cmd_str),
                                    default=True, auto_yes=auto_yes):
                 log('[*] Running: %s' % cmd_str)
-                subprocess.check_call(cmd)
-                changed = True
+                if _run_setup_cmd(cmd, 'installing Python prerequisites via %s' % pm['name'], allow_retry=True, auto_yes=auto_yes, log=log):
+                    changed = True
         if _ask_yes_no('Install %s into local virtual environment?' % ', '.join(PINNED_PY_DEPS),
                        default=True, auto_yes=auto_yes):
             venv_py = install_python_deps(res_root, data_dir=data, from_source=from_source, log=log)
@@ -1637,13 +1674,13 @@ def run_setup(res_root, data_dir=None, auto_yes=False, from_source=False, log=pr
             if _ask_yes_no('Install Quest 3 udev rules and reload udev via %s?' % esc['name'],
                            default=True, auto_yes=auto_yes):
                 log('[*] Running: %s' % format_cmd(priv))
-                subprocess.check_call(priv)
-                changed = True
-                adb_p = resolve_host_tool('adb', res_root=res_root, data_dir=data)
-                if adb_p:
-                    _run_quick([adb_p, 'kill-server'], timeout=10)
-                    check_adb_server(adb_p)
-                log('[+] udev rules installed and reloaded.')
+                if _run_setup_cmd(priv, 'installing udev rules via %s' % esc['name'], allow_retry=True, auto_yes=auto_yes, log=log):
+                    changed = True
+                    adb_p = resolve_host_tool('adb', res_root=res_root, data_dir=data)
+                    if adb_p:
+                        _run_quick([adb_p, 'kill-server'], timeout=10)
+                        check_adb_server(adb_p)
+                    log('[+] udev rules installed and reloaded.')
         else:
             log('[!] No privilege escalator found to write %s; run as root.' % UDEV_RULE_PATH)
 

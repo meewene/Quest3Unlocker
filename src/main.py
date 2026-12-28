@@ -3,6 +3,7 @@
 import argparse
 import datetime
 import os
+import subprocess
 import sys
 import tempfile
 import traceback
@@ -291,6 +292,12 @@ def main(argv=None):
         except KeyboardInterrupt:
             print('\n[!] Setup interrupted by user.')
             rc = 130
+        except subprocess.CalledProcessError as e:
+            print('\nSETUP FAILED: command exited with status %d' % e.returncode)
+            rc = 1
+        except RuntimeError as e:
+            print('\nSETUP FAILED: %s' % e)
+            rc = 1
         except Exception as e:
             traceback.print_exc()
             print('\nSETUP FAILED: %s' % e)
