@@ -91,6 +91,7 @@ Command-line options:
 | `--yes` | Skip the `YES` confirmation prompt. |
 | `--no-pause` | Do not wait for Enter before closing (useful for scripts). |
 | `--wait N` | Seconds to wait for an authorized adb device (default 90). |
+| `--serial ID` | Target a specific ADB/fastboot device serial when multiple devices are connected. |
 | `--resume-fastboot` | Resume flashing `vbmeta`/`boot` directly when the headset is already in fastboot mode after an interrupted run. |
 | `--build ID` | Explicit build id (`53145330037100520` or `53145330044500520`) for `--resume-fastboot` if no saved state is present. |
 

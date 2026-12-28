@@ -97,13 +97,13 @@ def run_process(cmd, timeout=30.0, stdin_bytes=None):
 
 
 class QuestDevice:
-    def __init__(self, log, resources=None):
+    def __init__(self, log, resources=None, serial=None):
         self.log = log
         self.res = resources or resource_root()
         self.bin_dir = os.path.join(self.res, 'assets', 'bin')
         self.adb_exe = os.path.join(self.bin_dir, 'adb.exe')
         self.fastboot_exe = os.path.join(self.bin_dir, 'fastboot.exe')
-        self.serial = None
+        self.serial = serial
         self.root_mode = None
         self.su_path = 'su'
         self._cc_port = PORT
@@ -151,17 +151,34 @@ class QuestDevice:
         return rc, out, err
 
     def wait_for_device(self, timeout=90):
-        """Wait until an authorized adb device is present; pick the first one."""
         t0 = time.time()
         last_note = 0.0
         saw_unauth = False
         while time.time() - t0 < timeout:
             entries = self.list_adb()
-            ready = [s for s, st in entries if st == 'device']
-            if ready:
+            if self.serial:
+                ready = [s for s, st in entries if s == self.serial and st == 'device']
+                unauth = [s for s, st in entries if s == self.serial and st == 'unauthorized']
+            else:
+                ready = [s for s, st in entries if st == 'device']
+                unauth = [s for s, st in entries if st == 'unauthorized']
+            if len(ready) == 1:
                 self.serial = ready[0]
                 return self.serial
-            unauth = [s for s, st in entries if st == 'unauthorized']
+            if len(ready) > 1:
+                quests = []
+                for s in ready:
+                    _, out, _ = run_process([self.adb_exe, '-s', s, 'shell', 'getprop', 'ro.product.model'], timeout=10)
+                    if out.strip() == MODEL_NAME:
+                        quests.append(s)
+                if len(quests) == 1:
+                    self.serial = quests[0]
+                    return self.serial
+                if len(quests) > 1:
+                    raise UnlockError('Multiple Quest 3 headsets connected (%s). Re-run with --serial <serial>.'
+                                      % ', '.join(quests))
+                raise UnlockError('Multiple adb devices connected (%s) and none reported model %r. '
+                                  'Disconnect extra devices or pass --serial.' % (', '.join(ready), MODEL_NAME))
             if unauth and not saw_unauth:
                 saw_unauth = True
                 self.log('[!] Headset is connected but USB debugging is not authorized.')
@@ -174,6 +191,8 @@ class QuestDevice:
                 elif entries:
                     self.log('[*] Waiting for authorized adb device (states: %s)...' % ', '.join('%s:%s' % e for e in entries))
             time.sleep(2)
+        if self.serial:
+            raise UnlockError('Authorized adb device %r not found within %ds.' % (self.serial, timeout))
         raise UnlockError(
             'No authorized adb device found. Connect the Quest 3 via USB, put on the '
             'headset and accept the "Allow USB debugging" prompt, then run again.')
@@ -206,7 +225,7 @@ class QuestDevice:
                 return self.serial
             elif len(entries) > 1:
                 serials = ', '.join(s for s, _ in entries)
-                raise UnlockError('Multiple fastboot devices connected (%s). Disconnect extra devices or specify one.' % serials)
+                raise UnlockError('Multiple fastboot devices connected (%s). Re-run with --serial <serial>.' % serials)
             now = time.time() - t0
             if now - last_note >= 15:
                 last_note = now

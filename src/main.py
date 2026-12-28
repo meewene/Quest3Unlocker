@@ -124,7 +124,7 @@ def run_unlock(dev, log, args):
     saved = dev.load_pending_flash()
     if args.resume_fastboot:
         return run_fastboot_resume(dev, log, args, saved=saved)
-    if saved and not dev.list_adb():
+    if saved and (not dev.serial or dev.serial == saved.get('serial')) and not dev.list_adb():
         fb_devs = dev.list_fastboot()
         if any(s == saved.get('serial') for s, _ in fb_devs):
             dev.serial = saved['serial']
@@ -246,6 +246,8 @@ def main(argv=None):
     ap.add_argument('--no-pause', action='store_true', help='do not wait for Enter before exiting')
     ap.add_argument('--wait', type=int, default=90,
                     help='seconds to wait for an authorized adb device (default 90)')
+    ap.add_argument('--serial', default=None,
+                    help='target a specific adb/fastboot device serial')
     ap.add_argument('--resume-fastboot', action='store_true',
                     help='resume flashing boot/vbmeta directly from fastboot mode')
     ap.add_argument('--build', choices=unlock_core.ACCEPTED_BUILDS, default=None,
@@ -276,7 +278,7 @@ def main(argv=None):
             log('[*] Cancelled (nothing was changed).')
             return 1
         log('')
-        dev = QuestDevice(log)
+        dev = QuestDevice(log, serial=args.serial)
         slot = run_unlock(dev, log, args)
         log('')
         log('=' * 72)
