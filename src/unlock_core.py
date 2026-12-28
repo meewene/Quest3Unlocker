@@ -24,6 +24,8 @@ ACCEPTED_BUILDS = ('53145330037100520', '53145330044500520')
 TIRAMISU_BUILDS = ('53145330037100520',)
 SU_CANDIDATES = ('/system/bin/su', 'su', '/data/local/tmp/su')
 MODEL_NAME = 'Quest 3'
+DEVICE_CODENAME = 'eureka'
+DISPLAY_ID = 'UP1A.231005.007.A1'
 
 
 class UnlockError(RuntimeError):
@@ -612,6 +614,101 @@ class QuestDevice:
                             'slaves': [s for s in slaves.split(',') if s]}
         return dm
 
+    @staticmethod
+    def _parse_gpt_boot_slots(raw, lbs):
+        if lbs not in (512, 4096) or len(raw) < lbs * 2:
+            return None
+        hdr = raw[lbs:lbs + 92]
+        if len(hdr) < 92 or hdr[:8] != b'EFI PART':
+            return None
+        hdr_size, hdr_crc = struct.unpack_from('<II', hdr, 12)
+        if hdr_size < 92 or hdr_size > lbs or lbs + hdr_size > len(raw):
+            return None
+        hdr_chk = bytearray(raw[lbs:lbs + hdr_size])
+        hdr_chk[16:20] = b'\x00\x00\x00\x00'
+        if (zlib.crc32(hdr_chk) & 0xffffffff) != hdr_crc:
+            return None
+        part_lba, num_entries, entry_size, entries_crc = struct.unpack_from('<QIII', hdr, 72)
+        table_off = part_lba * lbs
+        table_len = num_entries * entry_size
+        if entry_size < 128 or num_entries == 0 or table_off + table_len > len(raw):
+            return None
+        if (zlib.crc32(raw[table_off:table_off + table_len]) & 0xffffffff) != entries_crc:
+            return None
+        slots = {}
+        for i in range(num_entries):
+            ent = raw[table_off + i * entry_size:table_off + (i + 1) * entry_size]
+            if ent[:16] == b'\x00' * 16:
+                continue
+            name = ent[56:128].decode('utf-16le', 'ignore').split('\x00', 1)[0]
+            if name in ('boot_a', 'boot_b'):
+                fb = ent[54]
+                slots[name[-1]] = {
+                    'priority': fb & 0x03,
+                    'active': bool(fb & 0x04),
+                    'tries': (fb >> 3) & 0x07,
+                    'successful': bool(fb & 0x40),
+                    'unbootable': bool(fb & 0x80),
+                    'raw': fb,
+                }
+        return slots if ('a' in slots and 'b' in slots) else None
+
+    def _check_gpt_slot_attrs(self, slot):
+        code, out = self.root_capture(
+            'ba=$(readlink -f /dev/block/by-name/boot_a 2>/dev/null || true)\n'
+            'if [ -n "$ba" ]; then\n'
+            '  bn=$(basename "$ba")\n'
+            '  sys_p=$(readlink -f "/sys/class/block/$bn" 2>/dev/null || true)\n'
+            '  if [ -n "$sys_p" ]; then\n'
+            '    disk=$(basename "$(dirname "$sys_p")")\n'
+            '    if [ -b "/dev/block/$disk" ]; then\n'
+            '      lbs=$(blockdev --getss "/dev/block/$disk" 2>/dev/null || cat "/sys/block/$disk/queue/logical_block_size" 2>/dev/null || echo 4096)\n'
+            '      echo "Q3_GPT_DISK=$disk"\n'
+            '      echo "Q3_GPT_LBS=$lbs"\n'
+            '      echo "Q3_GPT_B64_START"\n'
+            '      dd if="/dev/block/$disk" bs=4096 count=32 2>/dev/null | base64\n'
+            '      echo "Q3_GPT_B64_END"\n'
+            '    fi\n'
+            '  fi\n'
+            'fi', timeout=25)
+        if code != 0:
+            return
+        m_b64 = re.search(r'(?ms)^Q3_GPT_B64_START\n(.*?)^Q3_GPT_B64_END$', out)
+        m_lbs = re.search(r'(?m)^Q3_GPT_LBS=(\d+)$', out)
+        if not m_b64 or not m_lbs:
+            return
+        try:
+            raw = base64.b64decode(''.join(m_b64.group(1).split()))
+            lbs = int(m_lbs.group(1))
+        except Exception:
+            return
+        slots = self._parse_gpt_boot_slots(raw, lbs)
+        if not slots:
+            return
+        sa, sb = slots['a'], slots['b']
+        self.log('    GPT slot attrs: a=(active=%d prio=%d tries=%d succ=%d unboot=%d) '
+                 'b=(active=%d prio=%d tries=%d succ=%d unboot=%d)'
+                 % (int(sa['active']), sa['priority'], sa['tries'], int(sa['successful']), int(sa['unbootable']),
+                    int(sb['active']), sb['priority'], sb['tries'], int(sb['successful']), int(sb['unbootable'])))
+        cur = slots[slot]
+        other_slot = 'b' if slot == 'a' else 'a'
+        other = slots[other_slot]
+        if cur['unbootable']:
+            raise UnlockError('GPT marks current slot %s as unbootable. Refusing to continue.' % slot)
+        if (other['active'] and not cur['active']) or (
+            not cur['active'] and other['priority'] > cur['priority']
+            and not other['unbootable'] and (other['successful'] or other['tries'] > 0)
+        ):
+            raise UnlockError(
+                'A pending OTA update has already switched the next-boot GPT active slot to %s '
+                '(currently running slot %s). Reboot or cancel the pending update before running.'
+                % (other_slot, slot))
+        if not cur['successful']:
+            raise UnlockError(
+                'Current slot %s is not marked boot-successful in GPT yet (tries_remaining=%d, '
+                'e.g. right after an OTA or sideload). Wait 1-2 minutes for boot verification '
+                'to finish and reboot once before running.' % (slot, cur['tries']))
+
     def check_ota_and_slots(self, slot):
         code, out = self.root_capture(
             'sc=$(command -v snapshotctl 2>/dev/null || true)\n'
@@ -644,16 +741,20 @@ class QuestDevice:
             '  fi\n'
             'fi' % slot, timeout=25)
         if code != 0:
-            return
+            raise UnlockError('OTA/slot preflight command failed (rc=%s out=%r)' % (code, out[-300:]))
 
         def section(tag):
             m = re.search(r'(?ms)^Q3_%s_START\n(.*?)^Q3_%s_END$' % (tag, tag), out)
-            return m.group(1) if m else ''
+            return m.group(1) if m else None
 
         snap = section('SNAP')
-        if snap:
+        if snap is not None:
             m_state = re.search(r'(?im)^Update state:\s*(.+?)\s*$', snap)
-            if m_state and m_state.group(1).lower() != 'none':
+            if not m_state:
+                raise UnlockError(
+                    'snapshotctl dump did not report Update state (out=%r). '
+                    'Refusing to continue without verified Virtual A/B state.' % snap.strip()[-240:])
+            if m_state.group(1).lower() != 'none':
                 raise UnlockError(
                     'Virtual A/B OTA snapshot is active (Update state: %s). '
                     'Wait for update verification/merge to finish and reboot before running.'
@@ -665,8 +766,12 @@ class QuestDevice:
                     'Refusing to continue.' % (m_slot.group(1), slot))
 
         dm_tbl = section('DM')
-        if dm_tbl:
+        if dm_tbl is not None:
             targets = re.findall(r'(?m)^\s*\d+-\d+:\s*([A-Za-z0-9_-]+)', dm_tbl)
+            if not targets:
+                raise UnlockError(
+                    'dmctl table system_%s returned no device-mapper targets (out=%r). '
+                    'Refusing to continue.' % (slot, dm_tbl.strip()[-240:]))
             non_linear = sorted({t for t in targets if t != 'linear'})
             if non_linear:
                 raise UnlockError(
@@ -702,6 +807,8 @@ class QuestDevice:
         if succ and succ not in ('0', '64'):
             raise UnlockError('Current slot %s is not marked boot-successful yet (e.g. right after an OTA or sideload). '
                               'Wait 1-2 minutes for boot verification to finish, then re-run.' % slot)
+        if not act or not succ or succ == '64':
+            self._check_gpt_slot_attrs(slot)
 
     def find_system_device(self, slot, image_size):
         dm = self._dm_table()
@@ -711,7 +818,7 @@ class QuestDevice:
 
         def is_linear_candidate(d):
             i = dm[d]
-            return i['size'] == image_size and not any(is_dm(s) for s in i['slaves'])
+            return i['size'] == image_size and bool(i['slaves']) and not any(is_dm(s) for s in i['slaves'])
 
         def dm_descendants(root):
             stack = list(dm[root]['slaves'])
@@ -758,6 +865,19 @@ class QuestDevice:
             names = ', '.join('%s=%s' % (d, i['name']) for d, i in sorted(dm.items()))
             raise UnlockError('could not find a writable linear system_%s block device of size %d (dm devices: %s)'
                               % (slot, image_size, names))
+        picked_name = dm[pick]['name']
+        if picked_name != want and re.fullmatch(r'[A-Za-z0-9_.-]+', picked_name):
+            dc_rc, dc_out = self.root_capture(
+                'dc=$(command -v dmctl 2>/dev/null || true)\n'
+                'if [ -n "$dc" ]; then echo Q3_HAS_DMCTL=1; "$dc" table %s 2>&1 || true; fi' % picked_name,
+                timeout=15)
+            if dc_rc == 0 and 'Q3_HAS_DMCTL=1' in dc_out:
+                targets = re.findall(r'(?m)^\s*\d+-\d+:\s*([A-Za-z0-9_-]+)', dc_out)
+                non_linear = sorted({t for t in targets if t != 'linear'})
+                if not targets or non_linear:
+                    raise UnlockError(
+                        'picked device %s (%s) is not a linear dm target (targets=%r).'
+                        % (pick, picked_name, targets))
         return '/dev/block/' + pick
 
     def _read_block_hashes(self, dev, bs, blocks):

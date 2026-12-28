@@ -172,11 +172,18 @@ def run_unlock(dev, log, args):
     log('    model=%r device=%r build=%r display=%r' % (model, codename, build, display))
     log('    slot=%r boot_completed=%r flash.locked=%r vbmeta.state=%r verifiedbootstate=%r'
         % (slot_suffix, booted, locked, vb_state, vb_color))
-    if model != 'Quest 3':
-        raise UnlockError('Unsupported device: expected "Quest 3", detected model %r. Nothing was changed.' % model)
+    if model != unlock_core.MODEL_NAME:
+        raise UnlockError('Unsupported device: expected %r, detected model %r. Nothing was changed.'
+                          % (unlock_core.MODEL_NAME, model))
+    if codename != unlock_core.DEVICE_CODENAME:
+        raise UnlockError('Unsupported device codename: expected %r, detected %r. Nothing was changed.'
+                          % (unlock_core.DEVICE_CODENAME, codename))
     if build not in unlock_core.ACCEPTED_BUILDS:
         raise UnlockError('Unsupported build %r. This tool only supports Quest 3 builds: %s. Nothing was changed.'
                           % (build, ', '.join(unlock_core.ACCEPTED_BUILDS)))
+    if display != unlock_core.DISPLAY_ID:
+        raise UnlockError('Unsupported display id: expected %r, detected %r. Nothing was changed.'
+                          % (unlock_core.DISPLAY_ID, display))
     if slot_suffix not in ('_a', '_b'):
         raise UnlockError('Could not determine active slot (ro.boot.slot_suffix=%r). Nothing was changed.' % slot_suffix)
     if booted != '1':
