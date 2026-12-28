@@ -82,7 +82,54 @@ def confirm_or_exit(args, log):
     return ans.upper() == 'YES'
 
 
+def run_fastboot_resume(dev, log, args, saved=None):
+    serial = dev.wait_for_fastboot_device(timeout=args.wait)
+    log('[*] Resuming in fastboot mode on device: %s' % serial)
+    unlocked = dev.fastboot_getvar('unlocked')
+    if unlocked != 'yes':
+        raise UnlockError('fastboot reports bootloader NOT unlocked (unlocked=%r); refusing to flash.' % unlocked)
+    cur_slot = dev.fastboot_getvar('current-slot').lstrip('_')
+    if cur_slot not in ('a', 'b'):
+        raise UnlockError('could not determine fastboot current-slot (got %r).' % cur_slot)
+    saved_matches = (saved is not None and saved.get('serial') == serial and saved.get('slot') == cur_slot
+                     and saved.get('build') in unlock_core.ACCEPTED_BUILDS)
+    if args.build:
+        build = args.build
+        misc_zero = bool(saved.get('misc_zero')) if (saved_matches and saved.get('build') == build) else False
+    elif saved_matches:
+        build = saved['build']
+        misc_zero = bool(saved.get('misc_zero'))
+    else:
+        raise UnlockError('Headset is in fastboot (slot %s), but no matching pending flash record was found. '
+                          'Re-run with --resume-fastboot --build <build> (%s).'
+                          % (cur_slot, ' or '.join(unlock_core.ACCEPTED_BUILDS)))
+    log('[*] Fastboot resume target: slot %s, build %s' % (cur_slot, build))
+    dev.verify_vbmeta_images(build)
+    dev.prepare_boot_image(build)
+    dev.flash_boot_fix(cur_slot, build, misc_zero)
+    log('[*] Waiting for Android to boot (first boot can take 1-3 minutes)...')
+    dev.wait_for_android_boot(timeout=300)
+    log('[*] Verifying final state...')
+    ok, _ = dev.verify_final_state(cur_slot)
+    if not ok:
+        raise UnlockError('Headset booted but final state verification failed; see [!!] lines above.')
+    dev.clear_pending_flash()
+    dev.root_mode = None
+    dev.detect_root()
+    dev.cleanup()
+    return cur_slot
+
+
 def run_unlock(dev, log, args):
+    saved = dev.load_pending_flash()
+    if args.resume_fastboot:
+        return run_fastboot_resume(dev, log, args, saved=saved)
+    if saved and not dev.list_adb():
+        fb_devs = dev.list_fastboot()
+        if any(s == saved.get('serial') for s, _ in fb_devs):
+            dev.serial = saved['serial']
+            log('[*] Detected headset in fastboot from an interrupted run; resuming flash...')
+            return run_fastboot_resume(dev, log, args, saved=saved)
     serial = dev.wait_for_device(timeout=args.wait)
     log('[*] Using adb device: %s' % serial)
     model = dev.getprop('ro.product.model')
@@ -158,6 +205,8 @@ def run_unlock(dev, log, args):
         log('[+] Bootloader unlock + critical unlock written and verified (0x1f).')
 
     log('')
+    if not already_patched:
+        dev.save_pending_flash(slot, build, misc_zero)
     log('[*] Applying /system boot fix (4-block patch)...')
     dev.apply_syspatch(slot, build, preflight=sp_plan)
 
@@ -169,6 +218,7 @@ def run_unlock(dev, log, args):
         ok, _ = dev.verify_final_state(slot)
         if not ok:
             raise UnlockError('Headset looks patched but final state verification failed; see log above.')
+        dev.clear_pending_flash()
         dev.cleanup()
         return slot
 
@@ -180,6 +230,7 @@ def run_unlock(dev, log, args):
     ok, _ = dev.verify_final_state(slot)
     if not ok:
         raise UnlockError('Headset booted but final state verification failed; see [!!] lines above.')
+    dev.clear_pending_flash()
     dev.root_mode = None
     dev.detect_root()
     dev.cleanup()
@@ -195,6 +246,10 @@ def main(argv=None):
     ap.add_argument('--no-pause', action='store_true', help='do not wait for Enter before exiting')
     ap.add_argument('--wait', type=int, default=90,
                     help='seconds to wait for an authorized adb device (default 90)')
+    ap.add_argument('--resume-fastboot', action='store_true',
+                    help='resume flashing boot/vbmeta directly from fastboot mode')
+    ap.add_argument('--build', choices=unlock_core.ACCEPTED_BUILDS, default=None,
+                    help='explicit build id when resuming in fastboot without saved state')
     args = ap.parse_args(argv)
 
     if args.check:

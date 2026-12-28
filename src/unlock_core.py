@@ -177,13 +177,75 @@ class QuestDevice:
             'headset and accept the "Allow USB debugging" prompt, then run again.')
 
     # ----------------------------------------------------------------- fastboot
-    def fastboot_serial_present(self):
+    def list_fastboot(self):
         rc, out, err = run_process([self.fastboot_exe, 'devices'], timeout=15)
+        entries = []
         for line in out.splitlines():
             parts = line.split()
-            if parts and parts[0] == self.serial and len(parts) >= 2 and parts[1] == 'fastboot':
-                return True
-        return False
+            if len(parts) >= 2 and parts[1] == 'fastboot':
+                entries.append((parts[0], parts[1]))
+        return entries
+
+    def fastboot_serial_present(self):
+        return any(s == self.serial for s, _ in self.list_fastboot())
+
+    def wait_for_fastboot_device(self, timeout=90):
+        t0 = time.time()
+        last_note = 0.0
+        while time.time() - t0 < timeout:
+            entries = self.list_fastboot()
+            if self.serial:
+                if any(s == self.serial for s, _ in entries):
+                    time.sleep(0.5)
+                    return self.serial
+            elif len(entries) == 1:
+                self.serial = entries[0][0]
+                time.sleep(0.5)
+                return self.serial
+            elif len(entries) > 1:
+                serials = ', '.join(s for s, _ in entries)
+                raise UnlockError('Multiple fastboot devices connected (%s). Disconnect extra devices or specify one.' % serials)
+            now = time.time() - t0
+            if now - last_note >= 15:
+                last_note = now
+                self.log('[*] Waiting for a Quest 3 in fastboot mode... (%.0fs)' % now)
+            time.sleep(1)
+        raise UnlockError('No fastboot device found within %ds. Connect the Quest 3 in fastboot mode and check Windows fastboot USB drivers.' % timeout)
+
+    def fastboot_getvar(self, name, timeout=20):
+        rc, out, err = self.fb(['getvar', name], timeout=timeout)
+        txt = out + '\n' + err
+        m = re.search(r'(?m)^%s:\s*(.+?)\s*$' % re.escape(name), txt)
+        return m.group(1).strip() if m else ''
+
+    def pending_flash_path(self):
+        return os.path.join(self.work_dir, 'pending_flash.json')
+
+    def save_pending_flash(self, slot, build, misc_zero):
+        path = self.pending_flash_path()
+        part = path + '.part'
+        with open(part, 'w', encoding='utf-8') as f:
+            json.dump({'serial': self.serial, 'slot': slot, 'build': build, 'misc_zero': bool(misc_zero)}, f)
+        os.replace(part, path)
+
+    def load_pending_flash(self):
+        path = self.pending_flash_path()
+        if not os.path.exists(path):
+            return None
+        try:
+            with open(path, 'r', encoding='utf-8') as f:
+                data = json.load(f)
+            return data if isinstance(data, dict) else None
+        except Exception:
+            return None
+
+    def clear_pending_flash(self):
+        path = self.pending_flash_path()
+        try:
+            if os.path.exists(path):
+                os.remove(path)
+        except OSError:
+            pass
 
     def fb(self, args, timeout=60):
         cmd = [self.fastboot_exe, '-s', self.serial] + list(args)
@@ -651,7 +713,8 @@ class QuestDevice:
         self.log('[*] Rebooting to bootloader via rb_bl (safe SYS_reboot path)...')
         self.run_root_script('/data/local/tmp/rb_bl bootloader', timeout=15)
         if not self.wait_fastboot(timeout):
-            raise UnlockError('headset did not enter fastboot mode within %ds' % timeout)
+            raise UnlockError('headset did not enter fastboot mode within %ds (on Windows, verify the '
+                              'fastboot USB driver is installed, then re-run with --resume-fastboot)' % timeout)
         self.log('[+] Headset is in fastboot mode (serial %s).' % self.serial)
 
     def _fb_checked(self, res, label, require_okay=True):
@@ -690,16 +753,14 @@ class QuestDevice:
         return paths
 
     def flash_boot_fix(self, slot, build, misc_zero):
-        rc, out, err = self.fb(['getvar', 'unlocked'], timeout=20)
-        txt = out + err
-        if 'unlocked: yes' not in txt:
-            raise UnlockError('fastboot reports bootloader NOT unlocked (%r); refusing to flash.'
-                              % txt.strip()[-200:])
+        unlocked = self.fastboot_getvar('unlocked')
+        if unlocked != 'yes':
+            raise UnlockError('fastboot reports bootloader NOT unlocked (unlocked=%r); refusing to flash.'
+                              % unlocked)
         self.log('    [fastboot] unlocked: yes')
-        rc, out, err = self.fb(['getvar', 'current-slot'], timeout=20)
-        txt = out + err
-        if ('current-slot: %s' % slot) not in txt:
-            raise UnlockError('fastboot active slot mismatch (expected %s): %r' % (slot, txt.strip()[-160:]))
+        cur_slot = self.fastboot_getvar('current-slot').lstrip('_')
+        if cur_slot != slot:
+            raise UnlockError('fastboot active slot mismatch (expected %s, got %r)' % (slot, cur_slot))
         self.log('    [fastboot] current-slot: %s' % slot)
 
         if not misc_zero:

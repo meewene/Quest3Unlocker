@@ -91,6 +91,8 @@ Command-line options:
 | `--yes` | Skip the `YES` confirmation prompt. |
 | `--no-pause` | Do not wait for Enter before closing (useful for scripts). |
 | `--wait N` | Seconds to wait for an authorized adb device (default 90). |
+| `--resume-fastboot` | Resume flashing `vbmeta`/`boot` directly when the headset is already in fastboot mode after an interrupted run. |
+| `--build ID` | Explicit build id (`53145330037100520` or `53145330044500520`) for `--resume-fastboot` if no saved state is present. |
 
 Logs are written to `%LOCALAPPDATA%\Quest3Unlocker\logs\unlock-<date>-<time>.log`.
 
@@ -127,7 +129,7 @@ Re-running the tool is safe: finished steps are detected and skipped. On an alre
 - **"Headset is connected but USB debugging is not authorized"** — put on the headset and tap **Allow**.
 - **"Tiramisu did not produce root"** — the tool prints the tail of `/data/local/tmp/tira_now.log`. Reboot the headset normally, unlock it, keep USB debugging authorized, and run again.
 - **"does not match the expected 5314 stock image"** — the headset's `/system` is not the supported stock build. Nothing was written; do not force it.
-- **"Android did not finish booting" / "booted into recovery"** — do not wipe data; re-run the tool (it resumes from the RPMB flags and system block state) and check the log file.
+- **"Android did not finish booting" / "booted into recovery" / fastboot interrupted** — do not wipe data; boot into fastboot (if not already there) and re-run the tool with `--resume-fastboot` (or `--resume-fastboot --build <build>` if no saved state exists) to finish flashing, and check the log file.
 
 ## Building from source
 
