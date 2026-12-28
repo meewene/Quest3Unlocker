@@ -311,8 +311,8 @@ class QuestDevice:
 
     def fastboot_getvar(self, name, timeout=20):
         rc, out, err = self.fb(['getvar', name], timeout=timeout)
-        txt = out + '\n' + err
-        m = re.search(r'(?m)^%s:[ \t]*([^\r\n]+?)[ \t]*$' % re.escape(name), txt)
+        txt = ((out or '') + '\n' + (err or '')).replace('\r\n', '\n').replace('\r', '\n')
+        m = re.search(r'(?m)^%s:[ \t]*([^\n]+?)[ \t]*$' % re.escape(name), txt)
         return m.group(1).strip() if m else ''
 
     def pending_flash_path(self):
@@ -1164,7 +1164,7 @@ class QuestDevice:
 
     def _fb_checked(self, res, label, require_okay=True, require_substr=None):
         rc, out, err = res
-        txt = ((out or '') + '\n' + (err or '')).strip()
+        txt = ((out or '') + '\n' + (err or '')).replace('\r\n', '\n').replace('\r', '\n').strip()
         has_failed = bool(re.search(r'(?m)^FAILED\b|\bFAILED\s*\(', txt))
         has_err = bool(re.search(r'(?im)^(?:fastboot(?:\.exe)?:\s*)?error:', txt))
         has_okay = bool(re.search(r'(?m)^OKAY\b|\bOKAY\s*(?:\[|$)', txt))
