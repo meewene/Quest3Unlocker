@@ -207,6 +207,12 @@ def run_unlock(dev, log, args, state=None):
     if booted != '1':
         raise UnlockError('The headset is not fully booted into Android yet (sys.boot_completed=%r). '
                           'Unlock it, wait for the home screen, then re-run.' % booted)
+    if locked not in ('0', '1'):
+        raise UnlockError('Could not determine bootloader lock state (ro.boot.flash.locked=%r). '
+                          'Nothing was changed.' % locked)
+    if vb_color not in ('green', 'yellow', 'orange'):
+        raise UnlockError('Unexpected verified boot state (ro.boot.verifiedbootstate=%r). '
+                          'Nothing was changed.' % vb_color)
     slot = slot_suffix[1:]
     need_wipe = (locked != '0' or vb_color != 'orange')
     state['need_wipe'] = need_wipe
