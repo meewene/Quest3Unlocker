@@ -708,18 +708,22 @@ class QuestDevice:
             '  fi\n'
             'fi', timeout=25)
         if code != 0:
+            self.log('    [!] Warning: could not read GPT boot slot attributes (rc=%s); skipping GPT slot check.' % code)
             return
         m_b64 = re.search(r'(?ms)^Q3_GPT_B64_START\n(.*?)^Q3_GPT_B64_END$', out)
         m_lbs = re.search(r'(?m)^Q3_GPT_LBS=(\d+)$', out)
         if not m_b64 or not m_lbs:
+            self.log('    [!] Warning: GPT boot slot header unavailable on device; skipping GPT slot check.')
             return
         try:
             raw = base64.b64decode(''.join(m_b64.group(1).split()))
             lbs = int(m_lbs.group(1))
-        except Exception:
+        except Exception as e:
+            self.log('    [!] Warning: could not decode GPT boot slot header (%s); skipping GPT slot check.' % e)
             return
         slots = self._parse_gpt_boot_slots(raw, lbs)
         if not slots:
+            self.log('    [!] Warning: could not parse CRC-verified boot_a/boot_b GPT entries; skipping GPT slot check.')
             return
         sa, sb = slots['a'], slots['b']
         self.log('    GPT slot attrs: a=(active=%d prio=%d tries=%d succ=%d unboot=%d) '
@@ -1111,28 +1115,32 @@ class QuestDevice:
         total = 0
         d = zlib.decompressobj()
         part = out + '.part'
-        with open(src, 'rb') as fi, open(part, 'wb') as fo:
-            while True:
-                c = fi.read(1 << 20)
-                if not c:
-                    break
-                dec = d.decompress(c)
+        try:
+            with open(src, 'rb') as fi, open(part, 'wb') as fo:
+                while True:
+                    c = fi.read(1 << 20)
+                    if not c:
+                        break
+                    dec = d.decompress(c)
+                    if dec:
+                        fo.write(dec)
+                        h.update(dec)
+                        total += len(dec)
+                dec = d.flush()
                 if dec:
                     fo.write(dec)
                     h.update(dec)
                     total += len(dec)
-            dec = d.flush()
-            if dec:
-                fo.write(dec)
-                h.update(dec)
-                total += len(dec)
-        if total != ent['size'] or h.hexdigest() != ent['sha256']:
+            if total != ent['size'] or h.hexdigest() != ent['sha256']:
+                raise UnlockError('bundled boot image for build %s failed its integrity check' % build)
+            os.replace(part, out)
+        except Exception:
             try:
-                os.remove(part)
+                if os.path.exists(part):
+                    os.remove(part)
             except OSError:
                 pass
-            raise UnlockError('bundled boot image for build %s failed its integrity check' % build)
-        os.replace(part, out)
+            raise
         return out
 
     def reboot_to_bootloader(self, timeout=90):
@@ -1310,6 +1318,7 @@ class QuestDevice:
         booted = False
         last_st = ''
         recovery_since = None
+        no_perm_since = None
         saw_fastboot_gone = False
         fastboot_since = None
         while time.time() - t0 < timeout:
@@ -1325,11 +1334,28 @@ class QuestDevice:
                 continue
             saw_fastboot_gone = True
             fastboot_since = None
+            entries = self.list_adb()
             st = None
-            for s, state in self.list_adb():
+            has_no_perm = False
+            for s, state in entries:
                 if s == self.serial:
                     st = state
+                    if state == 'no permissions':
+                        has_no_perm = True
                     break
+                if s == '????????????' and state == 'no permissions':
+                    has_no_perm = True
+            if has_no_perm and st in (None, 'no permissions'):
+                if no_perm_since is None:
+                    no_perm_since = time.time()
+                    self.log('    [!] ADB device detected but Linux USB permissions deny access (adb: no permissions).')
+                elif time.time() - no_perm_since >= 10:
+                    raise UnlockError(
+                        'Headset booted into ADB mode, but Linux USB permissions deny ADB access (no permissions). '
+                        'Run "./quest3-unlocker.sh --setup" to install udev rules for VIDs 2833/18d1, '
+                        'replug the headset, and verify the unlocked state.')
+            else:
+                no_perm_since = None
             if st == 'recovery':
                 if recovery_since is None:
                     recovery_since = time.time()
