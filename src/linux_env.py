@@ -1456,7 +1456,11 @@ def install_python_deps(res_root, data_dir=None, from_source=False, log=print):
         if not os.path.isfile(vpy):
             created_venv = not os.path.exists(venv_dir)
             log('[*] Creating Python virtual environment at %s ...' % venv_dir)
-            subprocess.check_call([sys.executable, '-m', 'venv', venv_dir])
+            rc_v, _, _ = _run_quick([sys.executable, '-m', 'venv', venv_dir], timeout=120)
+            if rc_v != 0 or not os.path.isfile(vpy):
+                if created_venv and os.path.isdir(venv_dir):
+                    shutil.rmtree(venv_dir, ignore_errors=True)
+                subprocess.check_call([sys.executable, '-m', 'venv', '--without-pip', venv_dir])
         rc_pip, _, _ = _run_quick([vpy, '-m', 'pip', '--version'], timeout=15)
         if rc_pip != 0:
             rc_ep, _, _ = _run_quick([vpy, '-m', 'ensurepip', '--upgrade'], timeout=60)
@@ -1655,6 +1659,7 @@ def run_setup(res_root, data_dir=None, auto_yes=False, from_source=False, log=pr
         roles = []
         try:
             importlib.import_module('venv')
+            importlib.import_module('ensurepip')
         except Exception:
             roles.append('python_venv')
         rc_pip, _, _ = _run_quick([sys.executable, '-m', 'pip', '--version'], timeout=10)
