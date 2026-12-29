@@ -1296,15 +1296,30 @@ def install_platform_tools_binary(data_dir=None, log=print):
         download_file(PLATFORM_TOOLS_URL, zpath, log=log)
         stage = os.path.join(tmp, 'stage')
         os.makedirs(stage, exist_ok=True)
+        stage_real = os.path.realpath(stage)
+        lib_rels = []
         with zipfile.ZipFile(zpath, 'r') as zf:
+            names = set(zf.namelist())
             for tool in ('adb', 'fastboot'):
                 member = 'platform-tools/' + tool
-                if member not in zf.namelist():
+                if member not in names:
                     raise RuntimeError('archive missing %s' % member)
                 out_p = os.path.join(stage, tool)
                 with zf.open(member) as src, open(out_p, 'wb') as dst:
                     shutil.copyfileobj(src, dst)
                 os.chmod(out_p, 0o755)
+            for info in zf.infolist():
+                if info.is_dir() or not info.filename.startswith('platform-tools/lib64/'):
+                    continue
+                rel = info.filename[len('platform-tools/'):]
+                out_p = os.path.realpath(os.path.join(stage_real, rel))
+                if not out_p.startswith(stage_real + os.sep):
+                    raise RuntimeError('unsafe zip member path: %s' % info.filename)
+                os.makedirs(os.path.dirname(out_p), exist_ok=True)
+                with zf.open(info) as src, open(out_p, 'wb') as dst:
+                    shutil.copyfileobj(src, dst)
+                os.chmod(out_p, 0o755)
+                lib_rels.append(rel)
         adb_ok, adb_msg = check_adb_binary(os.path.join(stage, 'adb'))
         fb_ok, fb_msg, _ = check_fastboot_binary(os.path.join(stage, 'fastboot'))
         if not adb_ok:
@@ -1312,6 +1327,13 @@ def install_platform_tools_binary(data_dir=None, log=print):
         if not fb_ok:
             raise RuntimeError('downloaded fastboot failed verification: %s' % fb_msg)
         os.makedirs(target_dir, exist_ok=True)
+        for rel in lib_rels:
+            dst_p = os.path.join(target_dir, rel)
+            os.makedirs(os.path.dirname(dst_p), exist_ok=True)
+            part = dst_p + '.part'
+            shutil.copy2(os.path.join(stage, rel), part)
+            os.chmod(part, 0o755)
+            os.replace(part, dst_p)
         for tool in ('adb', 'fastboot'):
             dst_p = os.path.join(target_dir, tool)
             part = dst_p + '.part'
