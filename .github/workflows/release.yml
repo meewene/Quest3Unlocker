@@ -1,0 +1,175 @@
+name: Release Windows Executable
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Release tag (e.g. v1.0.1)
+        required: true
+        default: v1.0.1
+        type: string
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: windows-latest
+    env:
+      RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
+    steps:
+      - name: Validate release tag
+        shell: pwsh
+        run: |
+          if ($env:RELEASE_TAG -notmatch '^v[0-9]+\.[0-9]+\.[0-9]+([-.][0-9A-Za-z.]+)?$') {
+            throw "Invalid release tag: $env:RELEASE_TAG"
+          }
+
+      - name: Checkout repository
+        uses: actions/checkout@v7.0.1
+
+      - name: Set up Python 3.14
+        uses: actions/setup-python@v7.1.0
+        with:
+          python-version: '3.14'
+          architecture: x64
+
+      - name: Install build dependencies
+        shell: pwsh
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -r requirements-build.txt
+
+      - name: Verify Windows host preflight
+        shell: python
+        run: |
+          import sys
+          sys.path.insert(0, 'src')
+          import linux_env
+          import unlock_core
+          report = linux_env.audit_environment(unlock_core.resource_root(), check_usb=False)
+          assert report['ok'], report
+
+      - name: Run source self-test
+        shell: pwsh
+        run: python src\main.py --check --no-pause
+
+      - name: Build Windows executable
+        shell: pwsh
+        run: python build.py
+
+      - name: Verify built executable
+        shell: pwsh
+        run: .\dist\Quest3Unlocker.exe --check --no-pause
+
+      - name: Package source archive, checksums, and release notes
+        shell: python
+        run: |
+          import hashlib
+          import os
+          import subprocess
+
+          def file_info(path):
+              h = hashlib.sha256()
+              with open(path, 'rb') as f:
+                  while True:
+                      chunk = f.read(4 << 20)
+                      if not chunk:
+                          break
+                      h.update(chunk)
+              size = os.path.getsize(path)
+              return size, size / (1024 * 1024), h.hexdigest()
+
+          exe_path = os.path.join('dist', 'Quest3Unlocker.exe')
+          zip_path = os.path.join('dist', 'Quest3Unlocker-source.zip')
+          subprocess.check_call([
+              'git', 'archive', '--format=zip', '--prefix=Quest3Unlocker/', 'HEAD', '-o', zip_path,
+          ])
+
+          exe_size, exe_mib, exe_sha = file_info(exe_path)
+          zip_size, zip_mib, zip_sha = file_info(zip_path)
+          repo = os.environ['GITHUB_REPOSITORY']
+
+          with open(os.path.join('dist', 'SHA256SUMS.txt'), 'w', encoding='utf-8', newline='\n') as f:
+              f.write(f'{exe_sha}  Quest3Unlocker.exe\n')
+              f.write(f'{zip_sha}  Quest3Unlocker-source.zip\n')
+
+          notes = (
+              '> [!IMPORTANT]\n'
+              '> **Tested on Meta Quest 3 (`53145330037100520`) — unlocked successfully.** Bootloader + critical unlock, `/system` patch, boot/vbmeta flashing, and clean Android boot with root and permissive SELinux were all verified on real hardware.\n'
+              '\n'
+              'Cross-platform (**Linux & Windows**) bootloader unlock and Android boot/root fix for **Meta Quest 3** on Horizon OS builds `53145330037100520` and `53145330044500520` (`UP1A.231005.007.A1`).\n'
+              '\n'
+              f'**Fork & original credits:** Built from the hardened [{repo}](https://github.com/{repo}) fork of [**GoshaByte/Quest3Unlocker**](https://github.com/GoshaByte/Quest3Unlocker) by **GoshaByte**. All original exploit integration, keymaster ROP chains, system/boot patches, and Windows tooling credit belongs strictly to **GoshaByte** and the third-party projects in [THIRD_PARTY_NOTICES.md](https://github.com/{repo}/blob/main/THIRD_PARTY_NOTICES.md).\n'
+              '\n'
+              '### Highlights\n'
+              '\n'
+              '- **Clean first-time unlock boot**: Automatically wipes `metadata`, `userdata`, and `vision` in fastboot on locked -> unlocked transitions so Horizon OS boots cleanly with fresh unlocked KeyMint keys instead of looping into recovery.\n'
+              '- **Working recovery `adbd`**: Both bundled patched boot images patch recovery ramdisk `init` to remain SELinux Permissive (`adb shell` and `adb reboot` work in recovery).\n'
+              '- **Critical exploit & asset fixes**: Fixed the keymaster `S_after` leak key mismatch, keyed all build-specific assets by build ID instead of A/B slot, and hardened ROP bounds checks and revert logic.\n'
+              '- **Read-only preflight before RPMB unlock**: Validates device identity (`Quest 3` / `eureka` / `UP1A.231005.007.A1`), OTA/Virtual A/B snapshot state, GPT slot flags, `/system` SHA-256, and `boot`/`vbmeta` assets before touching RPMB.\n'
+              '- **Resume & multi-device support**: Added staged `pending_flash.json` auto-resume (`--resume-fastboot`, `--wipe`, `--build`), `--serial` selection, and strict `vbmeta` rewrite verification.\n'
+              '- **Native Linux support**: Distro-agnostic `./quest3-unlocker.sh` launcher with host preflight, guided `--setup` / `--from-source`, and vendor-wide USB udev rules (`2833`, `18d1`).\n'
+              '\n'
+              '### Assets\n'
+              '\n'
+              '| File | Size | SHA-256 |\n'
+              '| --- | --- | --- |\n'
+              f'| `Quest3Unlocker.exe` (Windows x64 standalone) | {exe_size:,} bytes ({exe_mib:.2f} MiB) | `{exe_sha}` |\n'
+              f'| `Quest3Unlocker-source.zip` (full source + assets) | {zip_size:,} bytes ({zip_mib:.2f} MiB) | `{zip_sha}` |\n'
+              '| `SHA256SUMS.txt` | checksums | — |\n'
+              '\n'
+              '### Quick start (Windows)\n'
+              '\n'
+              '```powershell\n'
+              'Get-FileHash .\\Quest3Unlocker.exe -Algorithm SHA256\n'
+              '.\\Quest3Unlocker.exe --check\n'
+              '.\\Quest3Unlocker.exe\n'
+              '```\n'
+              '\n'
+              'On Linux, clone the repository (or extract `Quest3Unlocker-source.zip`) and run `./quest3-unlocker.sh --check` then `./quest3-unlocker.sh`.\n'
+              '\n'
+              '> [!CAUTION]\n'
+              '> **First-time unlocking erases all user data and apps** (already-unlocked headsets are not wiped). Back up first, keep USB connected throughout, never relock the bootloader, and never flash `xbl*`, `abl*`, `imagefv*`, `tz*`, or `hyp*`.\n'
+              '\n'
+              f'Full docs, troubleshooting, and reference hashes: [README.md](https://github.com/{repo}#readme) · [THIRD_PARTY_NOTICES.md](https://github.com/{repo}/blob/main/THIRD_PARTY_NOTICES.md)\n'
+          )
+
+          with open(os.path.join('dist', 'release-notes.md'), 'w', encoding='utf-8', newline='\n') as f:
+              f.write(notes)
+
+      - name: Publish GitHub Release
+        shell: python
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          import os
+          import shutil
+          import subprocess
+
+          gh = shutil.which('gh') or 'gh'
+          repo = os.environ['GITHUB_REPOSITORY']
+          tag = os.environ['RELEASE_TAG']
+          sha = os.environ['GITHUB_SHA']
+          assets = [
+              os.path.join('dist', 'Quest3Unlocker.exe'),
+              os.path.join('dist', 'Quest3Unlocker-source.zip'),
+              os.path.join('dist', 'SHA256SUMS.txt'),
+          ]
+          notes_file = os.path.join('dist', 'release-notes.md')
+          exists = subprocess.run([gh, 'release', 'view', tag, '-R', repo], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode == 0
+          if exists:
+              subprocess.check_call([gh, 'release', 'edit', tag, '-R', repo, '--title', f'Quest3Unlocker {tag}', '--notes-file', notes_file])
+              subprocess.check_call([gh, 'release', 'upload', tag, '-R', repo, '--clobber', *assets])
+          else:
+              subprocess.check_call([
+                  gh, 'release', 'create', tag,
+                  '-R', repo,
+                  '--target', sha,
+                  '--title', f'Quest3Unlocker {tag}',
+                  '--notes-file', notes_file,
+                  *assets,
+              ])
