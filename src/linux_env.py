@@ -206,6 +206,9 @@ def detect_escalator(which=shutil.which, exists=os.path.exists, euid=None):
     return {'name': None, 'bin': None}
 
 
+PRIV_PATH_PREFIX = 'PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:$PATH; export PATH; '
+
+
 def build_privileged_cmd(argv, esc=None):
     if esc is None:
         esc = detect_escalator()
@@ -215,7 +218,7 @@ def build_privileged_cmd(argv, esc=None):
     if not name or not esc.get('bin'):
         return None
     if name == 'su':
-        return [esc['bin'], 'root', '-c', format_cmd(argv)]
+        return [esc['bin'], 'root', '-c', PRIV_PATH_PREFIX + format_cmd(argv)]
     return [esc['bin']] + list(argv)
 
 
@@ -228,7 +231,7 @@ def build_privileged_shell_cmd(script, esc=None):
     if not name or not esc.get('bin'):
         return None
     if name == 'su':
-        return [esc['bin'], 'root', '-c', script]
+        return [esc['bin'], 'root', '-c', PRIV_PATH_PREFIX + script]
     return [esc['bin'], '/bin/sh', '-c', script]
 
 
@@ -974,6 +977,7 @@ def build_udev_install_script(rules_text, rule_path=UDEV_RULE_PATH):
     printf_args = ' '.join(shlex.quote(l) for l in rule_lines)
     lines = [
         'set -e',
+        'PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:$PATH; export PATH',
         'mkdir -p %s' % shlex.quote(os.path.dirname(rule_path)),
         'printf "%%s\\n" %s > %s' % (printf_args, qtmp),
         'chmod 644 %s' % qtmp,
@@ -1108,7 +1112,8 @@ def check_loopback_and_port(port=PORT, adb_path=None):
 
     s2 = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     try:
-        s2.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        if not is_windows():
+            s2.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         s2.bind(('127.0.0.1', port))
         return True, '127.0.0.1:%d available' % port
     except OSError as e:
@@ -1572,10 +1577,13 @@ def _ask_yes_no(prompt, default=True, auto_yes=False):
 
 def print_audit_report(report, log=print):
     env = report['env']
-    pm_name = env['pm']['name'] if env['pm'] else 'none (source mode)'
-    esc_name = env['escalator']['name'] or 'none'
-    log('[*] Linux host: arch=%s libc=%s distro=%s pm=%s priv=%s devmgr=%s'
-        % (env['arch'], env['libc'], env['distro'], pm_name, esc_name, env['dev_mgr']))
+    if is_linux():
+        pm_name = env['pm']['name'] if env['pm'] else 'none (source mode)'
+        esc_name = env['escalator']['name'] or 'none'
+        log('[*] Linux host: arch=%s libc=%s distro=%s pm=%s priv=%s devmgr=%s'
+            % (env['arch'], env['libc'], env['distro'], pm_name, esc_name, env['dev_mgr']))
+    else:
+        log('[*] Host: os=%s arch=%s' % (platform.system(), env['arch']))
     for item in report['items']:
         tag = {'ok': 'ok', 'warn': '--', 'error': '!!'}[item['severity']]
         log('    [%s] %s: %s' % (tag, item['id'], item['message']))

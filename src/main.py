@@ -346,6 +346,18 @@ def main(argv=None):
 
     if args.setup:
         print(BANNER)
+        if not linux_env.is_linux():
+            print('[*] --setup is only needed on Linux (Windows bundles adb/fastboot).')
+            report = linux_env.audit_environment(resource_root(), data_dir=data_dir, check_usb=False)
+            linux_env.print_audit_report(report, log=print)
+            if report['ok']:
+                print('\nHOST CHECK PASSED')
+                rc = 0
+            else:
+                print('\nHOST CHECK FAILED: install Python dependencies with "python -m pip install -r requirements-build.txt" (when running from source) and resolve the [!!] items above.')
+                rc = 1
+            pause_if_needed(args)
+            return rc
         try:
             res = linux_env.run_setup(
                 resource_root(),

@@ -45,7 +45,7 @@ run_priv_sh() {
     cmd_str="$1"
     case "$PRIV_NAME" in
         root) /bin/sh -c "$cmd_str" ;;
-        su) su root -c "$cmd_str" ;;
+        su) su root -c "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:\$PATH; export PATH; $cmd_str" ;;
         "")
             printf '%s\n' "[!] No privilege escalator (doas/sudo/su) found; run as root: $cmd_str" >&2
             return 1
