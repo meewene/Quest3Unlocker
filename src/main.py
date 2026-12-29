@@ -427,7 +427,7 @@ def main(argv=None):
             auto_yes=args.yes,
             from_source=args.from_source,
         )
-        if pf.get('venv_python') and os.path.abspath(pf['venv_python']) != os.path.abspath(sys.executable):
+        if pf['ok'] and pf.get('venv_python') and os.path.abspath(pf['venv_python']) != os.path.abspath(sys.executable):
             if argv is None and os.environ.get('Q3_REEXEC') != '1':
                 log.close()
                 env = dict(os.environ)
@@ -436,7 +436,10 @@ def main(argv=None):
         if not pf['ok']:
             raise UnlockError('Host dependency preflight failed; resolve the [!!] items above or run with --setup.')
         if not confirm_or_exit(args, log):
-            log('[*] Cancelled (nothing was changed).')
+            if not args.yes and not (sys.stdin and sys.stdin.isatty()):
+                log('[*] Non-interactive stdin without --yes; pass --yes to continue (nothing was changed).')
+            else:
+                log('[*] Cancelled (nothing was changed).')
             return 1
         log('')
         dev = QuestDevice(log, serial=args.serial)
