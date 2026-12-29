@@ -806,11 +806,23 @@ def check_udev_rules(
     vid_ne_re = re.compile(r'ATTRS?\{idVendor\}\s*!=\s*"([0-9a-fA-F]{4})"\s*,\s*GOTO\s*=\s*"([^"]+)"')
     label_re = re.compile(r'LABEL\s*=\s*"([^"]+)"')
     pid_re = re.compile(r'ATTRS?\{idProduct\}\s*==\s*"([0-9a-fA-F]{4})"')
+    subsys_eq_re = re.compile(r'SUBSYSTEMS?\s*==\s*"([^"]+)"')
+    subsys_ne_re = re.compile(r'SUBSYSTEMS?\s*!=\s*"([^"]+)"\s*,\s*GOTO\s*=\s*"([^"]+)"')
+    kernel_non_usb_re = re.compile(r'KERNEL\s*==\s*"(?:hidraw|tty|input|video|sound|net|block)[^"]*"')
+    action_remove_re = re.compile(r'ACTION\s*==\s*"remove"')
     goto_adb_re = re.compile(r'GOTO\s*=\s*"(user|adb|adbfast|adbmtp|adbptp|adbrndis|adbcdc|adbuvc|adbmass|adbmidi|adbaud|android_usb_rule_match)"')
     mode_re = re.compile(r'MODE\s*:?=\s*"?0?([0-7]{3})"?')
     owner_re = re.compile(r'OWNER\s*:?=\s*"([^"]+)"')
     group_re = re.compile(r'GROUP\s*:?=\s*"([^"]+)"')
     uaccess_re = re.compile(r'TAG\s*\+?=\s*"uaccess"')
+
+    def _line_targets_non_usb(rule_line):
+        if action_remove_re.search(rule_line) or kernel_non_usb_re.search(rule_line):
+            return True
+        for ss in subsys_eq_re.findall(rule_line):
+            if ss.lower() != 'usb':
+                return True
+        return False
 
     seen_dirs = set()
     for rdir in rule_dirs:
@@ -844,11 +856,23 @@ def check_udev_rules(
 
             cur_block_vid = None
             cur_block_end_label = None
+            skip_end_label = None
             for line in lines:
                 ml = label_re.search(line)
-                if ml and cur_block_end_label and ml.group(1) == cur_block_end_label:
-                    cur_block_vid = None
-                    cur_block_end_label = None
+                if ml:
+                    lbl = ml.group(1)
+                    if skip_end_label and lbl == skip_end_label:
+                        skip_end_label = None
+                        continue
+                    if cur_block_end_label and lbl == cur_block_end_label:
+                        cur_block_vid = None
+                        cur_block_end_label = None
+                        continue
+                if skip_end_label:
+                    continue
+                msne = subsys_ne_re.search(line)
+                if msne and msne.group(1).lower() != 'usb':
+                    skip_end_label = msne.group(2)
                     continue
                 mne = vid_ne_re.search(line)
                 if mne:
@@ -857,7 +881,9 @@ def check_udev_rules(
                     cur_block_end_label = mne.group(2) if cur_block_vid else None
                     continue
                 if cur_block_vid:
-                    if not pid_re.search(line) and ('ENV{adb_user}="yes"' in line or goto_adb_re.search(line)):
+                    if pid_re.search(line) or _line_targets_non_usb(line):
+                        continue
+                    if 'ENV{adb_user}="yes"' in line or goto_adb_re.search(line):
                         matched_files.add(fpath)
                         if adb_user_grants:
                             covered.add(cur_block_vid)
@@ -865,8 +891,21 @@ def check_udev_rules(
                             pending_groups.update(adb_user_pending)
                             if adb_user_uaccess_inactive:
                                 uaccess_only_vids.add(cur_block_vid)
+                    else:
+                        g, pg, ui = _line_grants_access(
+                            line, user_ctx, uaccess_active, group_gid_fn,
+                            mode_re, owner_re, group_re, uaccess_re,
+                        )
+                        if g or pg or ui:
+                            matched_files.add(fpath)
+                            if g:
+                                covered.add(cur_block_vid)
+                            else:
+                                pending_groups.update(pg)
+                                if ui:
+                                    uaccess_only_vids.add(cur_block_vid)
                     continue
-                if pid_re.search(line):
+                if pid_re.search(line) or _line_targets_non_usb(line):
                     continue
                 m = vid_re.search(line)
                 if not m:
