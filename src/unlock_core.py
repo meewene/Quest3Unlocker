@@ -954,12 +954,13 @@ class QuestDevice:
         try:
             self.push(local, remote, timeout=30)
             cmds = [
-                'sz=$(wc -c < %s); [ "$sz" -eq %d ] || { echo "pushed blob size mismatch ($sz != %d)"; exit 4; }'
-                % (remote, want_len, want_len),
-                'set -- $(sha256sum %s); [ "$1" = "%s" ] || { echo "pushed blob sha256 mismatch ($1 != %s)"; exit 4; }'
-                % (remote, want_sha, want_sha),
-                'blockdev --setrw %s' % dev,
-                'ro=$(blockdev --getro %s); [ "$ro" = "0" ] || { echo "device still read-only"; exit 3; }' % dev,
+                'sz=$(wc -c < %s 2>/dev/null) || { echo "pushed blob size check failed"; exit 4; }' % remote,
+                '[ "$sz" -eq %d ] || { echo "pushed blob size mismatch ($sz != %d)"; exit 4; }' % (want_len, want_len),
+                'sha_line=$(sha256sum %s 2>/dev/null) || { echo "pushed blob sha256 check failed"; exit 4; }' % remote,
+                'set -- $sha_line; [ "$1" = "%s" ] || { echo "pushed blob sha256 mismatch ($1 != %s)"; exit 4; }' % (want_sha, want_sha),
+                'blockdev --setrw %s || { echo "blockdev --setrw failed"; exit 3; }' % dev,
+                'ro=$(blockdev --getro %s 2>/dev/null) || { echo "blockdev --getro failed"; exit 3; }' % dev,
+                '[ "$ro" = "0" ] || { echo "device still read-only"; exit 3; }',
             ]
             for i, b in enumerate(target_blocks):
                 cmds.append('dd if=%s of=%s bs=%d skip=%d seek=%d count=1 conv=notrunc 2>&1'
@@ -1050,10 +1051,14 @@ class QuestDevice:
             try:
                 rc_rb, out_rb = self._write_syspatch_blocks(dev, bs, need, 'before_b64')
                 if rc_rb == 0:
-                    self.log('    [!] Rolled back %d /system block(s) to pre-write bytes.' % len(need))
-                    if was_stock:
-                        self._last_syspatch_clean = True
-                    return True
+                    rb_cur = self._read_block_hashes(dev, bs, need)
+                    if all(h == b['before_sha256'] for b, h in zip(need, rb_cur)):
+                        self.log('    [!] Rolled back and verified %d /system block(s) to pre-write bytes.' % len(need))
+                        if was_stock:
+                            self._last_syspatch_clean = True
+                        return True
+                    self.log('    [!] Rollback readback mismatch; /system may be in a partial state.')
+                    return False
                 self.log('    [!] Rollback of /system blocks failed (rc=%s out=%r)' % (rc_rb, out_rb[-200:]))
             except Exception as e:
                 self.log('    [!] Rollback of /system blocks raised: %s' % e)
