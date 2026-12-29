@@ -16,6 +16,16 @@ Cross-platform (**Linux & Windows**) bootloader unlock and Android boot/root fix
 - **Interrupted-flash resume & multi-device support**: Tracks staged flash state (`pending_flash.json`) with auto-resume (`--resume-fastboot`, `--wipe`, `--build`), `--serial` targeting, and strict `vbmeta` rewrite verification.
 - **Distro-agnostic Linux support**: POSIX launcher (`./quest3-unlocker.sh`) with full host preflight, guided `--setup` (system package manager or `--from-source` fallback), and vendor-wide USB udev rules (`2833`, `18d1`).
 
+## Download
+
+Prebuilt Windows releases are built and self-tested automatically via [GitHub Actions](.github/workflows/release.yml) on `windows-latest`. Latest release: [**v1.0.1**](https://github.com/meewene/Quest3Unlocker/releases/tag/v1.0.1).
+
+| File | Size | SHA-256 |
+| --- | --- | --- |
+| [`Quest3Unlocker.exe`](https://github.com/meewene/Quest3Unlocker/releases/download/v1.0.1/Quest3Unlocker.exe) (Windows x64 standalone) | 128,849,651 bytes (122.88 MiB) | `68faece533b3b4d10699d11ad457d5b46214270434f8953d280dc5205f215584` |
+| [`Quest3Unlocker-source.zip`](https://github.com/meewene/Quest3Unlocker/releases/download/v1.0.1/Quest3Unlocker-source.zip) (full source + assets) | 96,527,459 bytes (92.06 MiB) | `5804923273a84de3126ca941b447714ea676da5322671d8c1c007c18aee1d671` |
+| [`SHA256SUMS.txt`](https://github.com/meewene/Quest3Unlocker/releases/download/v1.0.1/SHA256SUMS.txt) | checksums | — |
+
 ## Supported firmware
 
 | Property | Required value |
@@ -67,7 +77,15 @@ Host preflight checks Python stdlib, `unicorn`, `lief`, `adb`, `fastboot` (`--di
 
 ### Windows
 
-Download a prebuilt `Quest3Unlocker.exe` from [Releases](https://github.com/meewene/Quest3Unlocker/releases) when available (verify its SHA-256 against `SHA256SUMS.txt`), or run directly from source with Python 3.9+ x64 (tested on Python 3.14 x64; `adb.exe`/`fastboot.exe` are bundled):
+Download [`Quest3Unlocker.exe`](https://github.com/meewene/Quest3Unlocker/releases/download/v1.0.1/Quest3Unlocker.exe) from the [**v1.0.1 release**](https://github.com/meewene/Quest3Unlocker/releases/tag/v1.0.1) (self-contained — no Python or ADB install needed), verify its SHA-256, and run it:
+
+```powershell
+Get-FileHash .\Quest3Unlocker.exe -Algorithm SHA256
+.\Quest3Unlocker.exe --check
+.\Quest3Unlocker.exe
+```
+
+Or run directly from source with Python 3.9+ x64 (tested on Python 3.14 x64; `adb.exe`/`fastboot.exe` are bundled):
 
 ```powershell
 python -m pip install -r requirements-build.txt
@@ -76,7 +94,7 @@ python src\main.py
 ```
 
 > [!NOTE]
-> Unsigned Windows executables bundling `adb` and exploit payloads may trigger SmartScreen or antivirus warnings. Always verify the release SHA-256 or build from source.
+> Unsigned Windows executables bundling `adb` and exploit payloads may trigger SmartScreen or antivirus warnings. Verify the SHA-256 above against [`SHA256SUMS.txt`](https://github.com/meewene/Quest3Unlocker/releases/download/v1.0.1/SHA256SUMS.txt) (or build from source) before choosing **More info -> Run anyway**.
 
 ### CLI options
 
@@ -117,7 +135,7 @@ Re-running on an already-unlocked/patched headset is safe: completed steps are s
 
 ## Building standalone binaries
 
-Build a PyInstaller one-file executable natively on the target OS (`dist/Quest3Unlocker` on Linux, `dist\Quest3Unlocker.exe` on Windows):
+Windows releases are built automatically via [`.github/workflows/release.yml`](.github/workflows/release.yml) (trigger manually via **Actions -> Release Windows Executable** or push a `v*` tag). You can also build a PyInstaller one-file executable locally on the target OS (`dist/Quest3Unlocker` on Linux, `dist\Quest3Unlocker.exe` on Windows):
 
 Linux:
 
@@ -143,6 +161,8 @@ Optional asset-regeneration scripts live in `tools/` (`gen_syspatch.py`, `prep_i
 
 ```text
 Quest3Unlocker/
+  .github/workflows/
+    release.yml            GitHub Actions Windows x64 release builder
   quest3-unlocker.sh       POSIX sh Linux launcher (auto-bootstraps Python / venv)
   build.py                 PyInstaller one-file builder (Linux & Windows)
   requirements-build.txt   Pinned Python deps (pyinstaller, unicorn, lief)
