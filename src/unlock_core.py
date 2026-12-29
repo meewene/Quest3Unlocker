@@ -1211,8 +1211,17 @@ class QuestDevice:
         slot_succ = self.fastboot_getvar('slot-successful:%s' % slot)
         slot_retry = self.fastboot_getvar('slot-retry-count:%s' % slot)
         slot_unboot = self.fastboot_getvar('slot-unbootable:%s' % slot)
+        reboot_cnt = self.fastboot_getvar('unlocked-reboot-count')
         self.log('    [fastboot] product=%r slot-successful=%r slot-retry-count=%r slot-unbootable=%r'
                  % (fb_product, slot_succ, slot_retry, slot_unboot))
+        if fb_product != DEVICE_CODENAME:
+            raise UnlockError('Unsupported fastboot device product: expected %r, got %r; refusing to flash.'
+                              % (DEVICE_CODENAME, fb_product))
+        if reboot_cnt:
+            self.log('    [fastboot] unlocked-reboot-count: %s' % reboot_cnt)
+            if reboot_cnt.lower() != 'unlimited':
+                self.log('    [!] Warning: bootloader reports unlocked-reboot-count=%r; '
+                         'this ABL may auto-relock after remaining boots.' % reboot_cnt)
         if slot_unboot.lower() == 'yes':
             raise UnlockError('fastboot reports slot %s is marked unbootable; refusing to flash.' % slot)
 
@@ -1237,12 +1246,12 @@ class QuestDevice:
             self._fb_checked(self.fb(['erase', 'vision'], timeout=60), 'erase vision')
         self.log('[*] Flashing complete; rebooting to Android...')
         rc, out, err = self.fb(['reboot'], timeout=30)
-        txt = ((out or '') + '\n' + (err or '')).strip()
+        txt = ((out or '') + '\n' + (err or '')).replace('\r\n', '\n').replace('\r', '\n').strip()
         if rc != 0 or re.search(r'(?m)^FAILED\b|\bFAILED\s*\(', txt):
             time.sleep(1.0)
             if self.fastboot_serial_present():
                 rc2, out2, err2 = self.fb(['reboot'], timeout=30)
-                txt2 = ((out2 or '') + '\n' + (err2 or '')).strip()
+                txt2 = ((out2 or '') + '\n' + (err2 or '')).replace('\r\n', '\n').replace('\r', '\n').strip()
                 if (rc2 != 0 or re.search(r'(?m)^FAILED\b|\bFAILED\s*\(', txt2)) and self.fastboot_serial_present():
                     raise UnlockError('fastboot reboot failed (rc=%s): %s' % (rc2, txt2[-300:]))
 

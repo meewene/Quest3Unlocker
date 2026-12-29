@@ -100,6 +100,10 @@ def run_fastboot_resume(dev, log, args, saved=None, state=None):
     if dev.fastboot_getvar('is-userspace').lower() == 'yes':
         raise UnlockError('Headset is in userspace fastbootd instead of bootloader fastboot; '
                           'reboot to bootloader and retry with --resume-fastboot.')
+    fb_product = dev.fastboot_getvar('product')
+    if fb_product != unlock_core.DEVICE_CODENAME:
+        raise UnlockError('Unsupported fastboot device product: expected %r, got %r; refusing to flash.'
+                          % (unlock_core.DEVICE_CODENAME, fb_product))
     unlocked = dev.fastboot_getvar('unlocked')
     if unlocked != 'yes':
         raise UnlockError('fastboot reports bootloader NOT unlocked (unlocked=%r); refusing to flash.' % unlocked)
