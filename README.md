@@ -18,13 +18,13 @@ Cross-platform (**Linux & Windows**) bootloader unlock and Android boot/root fix
 
 ## Download
 
-Prebuilt Windows releases are built and self-tested automatically via [GitHub Actions](.github/workflows/release.yml) on `windows-latest`. Latest release: [**v1.0.1**](https://github.com/meewene/Quest3Unlocker/releases/tag/v1.0.1).
+Prebuilt Windows releases are built and self-tested automatically via [GitHub Actions](.github/workflows/release.yml) on `windows-latest`. Latest release: [**v1.0.2**](https://github.com/meewene/Quest3Unlocker/releases/tag/v1.0.2).
 
 | File | Size | SHA-256 |
 | --- | --- | --- |
-| [`Quest3Unlocker.exe`](https://github.com/meewene/Quest3Unlocker/releases/download/v1.0.1/Quest3Unlocker.exe) (Windows x64 standalone) | 128,849,651 bytes (122.88 MiB) | `68faece533b3b4d10699d11ad457d5b46214270434f8953d280dc5205f215584` |
-| [`Quest3Unlocker-source.zip`](https://github.com/meewene/Quest3Unlocker/releases/download/v1.0.1/Quest3Unlocker-source.zip) (full source + assets) | 96,527,459 bytes (92.06 MiB) | `5804923273a84de3126ca941b447714ea676da5322671d8c1c007c18aee1d671` |
-| [`SHA256SUMS.txt`](https://github.com/meewene/Quest3Unlocker/releases/download/v1.0.1/SHA256SUMS.txt) | checksums | — |
+| [`Quest3Unlocker.exe`](https://github.com/meewene/Quest3Unlocker/releases/download/v1.0.2/Quest3Unlocker.exe) (Windows x64 standalone) | 128,854,079 bytes (122.88 MiB) | `fb8c11546288712fa6f2ce2cf0e1a1487cbd4119d122e7ad0394da9c4c98f744` |
+| [`Quest3Unlocker-source.zip`](https://github.com/meewene/Quest3Unlocker/releases/download/v1.0.2/Quest3Unlocker-source.zip) (full source + assets) | 96,529,626 bytes (92.06 MiB) | `3b2a1a4283565c0606b3ad9c53a1c4e5fded5ffeb4d34cc3c062a32e74847647` |
+| [`SHA256SUMS.txt`](https://github.com/meewene/Quest3Unlocker/releases/download/v1.0.2/SHA256SUMS.txt) | checksums | — |
 
 ## Supported firmware
 
@@ -77,7 +77,7 @@ Host preflight checks Python stdlib, `unicorn`, `lief`, `adb`, `fastboot` (`--di
 
 ### Windows
 
-Download [`Quest3Unlocker.exe`](https://github.com/meewene/Quest3Unlocker/releases/download/v1.0.1/Quest3Unlocker.exe) from the [**v1.0.1 release**](https://github.com/meewene/Quest3Unlocker/releases/tag/v1.0.1) (self-contained — no Python or ADB install needed), verify its SHA-256, and run it:
+Download [`Quest3Unlocker.exe`](https://github.com/meewene/Quest3Unlocker/releases/download/v1.0.2/Quest3Unlocker.exe) from the [**v1.0.2 release**](https://github.com/meewene/Quest3Unlocker/releases/tag/v1.0.2) (self-contained — no Python or ADB install needed), verify its SHA-256, and run it:
 
 ```powershell
 Get-FileHash .\Quest3Unlocker.exe -Algorithm SHA256
@@ -94,7 +94,7 @@ python src\main.py
 ```
 
 > [!NOTE]
-> Unsigned Windows executables bundling `adb` and exploit payloads may trigger SmartScreen or antivirus warnings. Verify the SHA-256 above against [`SHA256SUMS.txt`](https://github.com/meewene/Quest3Unlocker/releases/download/v1.0.1/SHA256SUMS.txt) (or build from source) before choosing **More info -> Run anyway**.
+> Unsigned Windows executables bundling `adb` and exploit payloads may trigger SmartScreen or antivirus warnings. Verify the SHA-256 above against [`SHA256SUMS.txt`](https://github.com/meewene/Quest3Unlocker/releases/download/v1.0.2/SHA256SUMS.txt) (or build from source) before choosing **More info -> Run anyway**.
 
 ### CLI options
 
