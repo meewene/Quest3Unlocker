@@ -433,7 +433,7 @@ def main(argv=None):
         interactive = bool(sys.stdin and sys.stdin.isatty())
         pf = linux_env.preflight_host(
             resource_root(),
-            data_dir=app_data_dir(),
+            data_dir=data_dir,
             log=log,
             interactive=interactive,
             auto_yes=args.yes,
